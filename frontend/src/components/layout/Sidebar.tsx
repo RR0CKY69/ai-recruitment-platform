@@ -10,6 +10,7 @@ import {
   ClipboardCheck,
   GitBranch,
   Building2,
+  BrainCircuit,
 } from 'lucide-react'
 import { useAuth } from '../../features/auth/AuthContext'
 import StyledSelect from '../shared/StyledSelect'
@@ -28,6 +29,7 @@ const groups = [
     label: 'Recruitment',
     links: [
       { to: '/matching', label: 'AI Matching', icon: Search },
+      { to: '/ml-models', label: 'ML Models', icon: BrainCircuit },
       { to: '/evaluations', label: 'Evaluations', icon: ClipboardCheck },
       { to: '/shortlisted', label: 'Shortlisted', icon: Star },
       { to: '/pipeline', label: 'Pipeline', icon: GitBranch },
