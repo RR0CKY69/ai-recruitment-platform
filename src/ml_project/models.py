@@ -270,6 +270,10 @@ class JobCandidate(TimestampMixin, Base):
     candidate_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
     created_by_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     stage: Mapped[str] = mapped_column(String(20), nullable=False, default="SOURCED")
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removed_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     workspace: Mapped[Workspace] = relationship(back_populates="job_candidates", foreign_keys=[workspace_id])
     job: Mapped[Job] = relationship(
         back_populates="job_candidates",
@@ -282,6 +286,93 @@ class JobCandidate(TimestampMixin, Base):
     match_results: Mapped[list[MatchResult]] = relationship(back_populates="job_candidate")
     shortlist_entries: Mapped[list[Shortlist]] = relationship(back_populates="job_candidate")
     evaluation_labels: Mapped[list[EvaluationLabel]] = relationship(back_populates="job_candidate")
+
+
+class JobLifecycleEvent(Base):
+    __tablename__ = "job_lifecycle_events"
+    __table_args__ = (
+        CheckConstraint(
+            "event_type IN ('OPENED', 'ON_HOLD', 'CLOSED', 'REOPENED', 'FILLED')",
+            name="ck_job_lifecycle_events_type_valid",
+        ),
+        CheckConstraint(
+            "source IN ('live', 'import')",
+            name="ck_job_lifecycle_events_source_valid",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "job_id"],
+            ["jobs.workspace_id", "jobs.id"],
+            name="fk_job_lifecycle_events_workspace_job",
+            ondelete="CASCADE",
+        ),
+        Index("ix_job_lifecycle_events_workspace_occurred", "workspace_id", "occurred_at"),
+        Index("ix_job_lifecycle_events_job_occurred", "job_id", "occurred_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    event_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="live")
+    event_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSON, nullable=False, default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+
+
+class JobCandidateStageEvent(Base):
+    __tablename__ = "job_candidate_stage_events"
+    __table_args__ = (
+        CheckConstraint(
+            "from_stage IS NULL OR from_stage IN "
+            "('SOURCED', 'REVIEWING', 'SHORTLISTED', 'REJECTED', 'HIRED')",
+            name="ck_job_candidate_stage_events_from_valid",
+        ),
+        CheckConstraint(
+            "to_stage IN ('SOURCED', 'REVIEWING', 'SHORTLISTED', 'REJECTED', 'HIRED')",
+            name="ck_job_candidate_stage_events_to_valid",
+        ),
+        CheckConstraint(
+            "source IN ('live', 'import')",
+            name="ck_job_candidate_stage_events_source_valid",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "job_id"],
+            ["jobs.workspace_id", "jobs.id"],
+            name="fk_job_candidate_stage_events_workspace_job",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id", "candidate_id"],
+            ["candidates.workspace_id", "candidates.id"],
+            name="fk_job_candidate_stage_events_workspace_candidate",
+            ondelete="CASCADE",
+        ),
+        Index("ix_job_candidate_stage_events_workspace_occurred", "workspace_id", "occurred_at"),
+        Index("ix_job_candidate_stage_events_job_candidate_occurred", "job_id", "candidate_id", "occurred_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    job_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    candidate_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    from_stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    to_stage: Mapped[str] = mapped_column(String(20), nullable=False)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    source: Mapped[str] = mapped_column(String(20), nullable=False, default="live")
+    event_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSON, nullable=False, default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
 
 
 class MatchResult(TimestampMixin, Base):

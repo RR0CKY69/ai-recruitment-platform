@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from ml_project.models import (
+    AuditLog,
     Candidate,
     CandidateSkill,
     CandidateSource,
@@ -758,3 +759,199 @@ def test_candidate_update_preserves_recruitment_history(postgres_client):
         assert session.get(MatchResult, match_result_id) is not None
         assert session.get(Shortlist, shortlist_id) is not None
         assert session.get(EvaluationLabel, label_id) is not None
+
+
+def _assign(factory, records, *, job_key="job_a", stage="SOURCED"):
+    with factory.begin() as session:
+        association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records[job_key],
+            candidate_id=records["candidate_a"],
+            stage=stage,
+        )
+        session.add(association)
+        session.flush()
+        return association.id
+
+
+# ---------------------------------------------------------------------------
+# Soft removal of job assignments (PostgreSQL)
+# ---------------------------------------------------------------------------
+
+
+def test_pg_removal_soft_deletes_assignment_and_keeps_profile(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    association_id = _assign(factory, records)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"workspace_id": str(records["workspace_a"])}
+
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params=params,
+        headers=headers,
+    )
+    assert response.status_code == 204
+
+    with factory.begin() as session:
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None
+        assert preserved.removed_at is not None
+        assert preserved.removed_by_id == records["user_id"]
+        assert session.get(Candidate, records["candidate_a"]) is not None
+        audit = session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "job_candidate.removed",
+                AuditLog.entity_id == association_id,
+            )
+        )
+        assert audit is not None
+        assert audit.details["reason"] == "manual_removal"
+
+    listing = client.get(
+        f"/jobs/{records['job_a']}/candidates", params=params, headers=headers
+    )
+    assert listing.status_code == 200
+    assert listing.json() == []
+
+
+def test_pg_removal_leaves_other_job_assignments_untouched(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    with factory.begin() as session:
+        second_job = Job(
+            workspace_id=records["workspace_a"],
+            title="Second Role",
+            description="Another role.",
+            status="OPEN",
+        )
+        session.add(second_job)
+        session.flush()
+        second_job_id = second_job.id
+        first = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records["job_a"],
+            candidate_id=records["candidate_a"],
+        )
+        second = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=second_job_id,
+            candidate_id=records["candidate_a"],
+        )
+        session.add_all([first, second])
+        session.flush()
+        second_id = second.id
+
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"workspace_id": str(records["workspace_a"])}
+
+    assert client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params=params,
+        headers=headers,
+    ).status_code == 204
+
+    with factory.begin() as session:
+        assert session.get(JobCandidate, second_id).removed_at is None
+
+    second_listing = client.get(
+        f"/jobs/{second_job_id}/candidates", params=params, headers=headers
+    )
+    assert [item["candidate_id"] for item in second_listing.json()] == [
+        str(records["candidate_a"])
+    ]
+
+
+def test_pg_removal_is_idempotent(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    association_id = _assign(factory, records)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"workspace_id": str(records["workspace_a"])}
+
+    for _ in range(2):
+        response = client.delete(
+            f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+            params=params,
+            headers=headers,
+        )
+        assert response.status_code == 204
+
+    with factory.begin() as session:
+        audits = session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "job_candidate.removed",
+                AuditLog.entity_id == association_id,
+            )
+        ).all()
+        assert len(audits) == 1
+
+
+def test_pg_removal_shortlist_entry_is_preserved_and_marked_removed(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    with factory.begin() as session:
+        association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records["job_a"],
+            candidate_id=records["candidate_a"],
+            stage="SHORTLISTED",
+        )
+        session.add(association)
+        session.flush()
+        shortlist = Shortlist(job_candidate_id=association.id, added_by_id=records["user_id"])
+        session.add(shortlist)
+        session.flush()
+        shortlist_id = shortlist.id
+        association_id = association.id
+
+    token = _token(client, records["email"])
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 204
+
+    with factory.begin() as session:
+        assert session.get(JobCandidate, association_id).removed_at is not None
+        preserved = session.get(Shortlist, shortlist_id)
+        assert preserved is not None and preserved.status == "REMOVED"
+
+
+def test_pg_cannot_remove_hired_assignment(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    association_id = _assign(factory, records, stage="HIRED")
+    token = _token(client, records["email"])
+
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 409
+
+    with factory.begin() as session:
+        assert session.get(JobCandidate, association_id).removed_at is None
+
+
+def test_pg_removal_outside_workspace_is_forbidden(postgres_client):
+    client, factory = postgres_client
+    records = _seed_records(factory)
+    association_id = _assign(factory, records)
+    token = _token(client, records["email"])
+
+    # Workspace B job with workspace A membership is not reachable at all.
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["unassigned_workspace"])},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 403
+
+    with factory.begin() as session:
+        assert session.get(JobCandidate, association_id).removed_at is None

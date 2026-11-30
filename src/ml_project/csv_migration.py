@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from ml_project.config import PROJECT_ROOT
 from ml_project.database import create_session_factory
+from ml_project.job_lifecycle import record_job_event, record_stage_transition
 from ml_project.models import (
     Candidate,
     CandidateSkill,
@@ -793,6 +794,7 @@ def execute_migration(
     pair_map: dict[tuple[str, str], UUID] = {}
 
     with session_factory.begin() as session:
+        import_timestamp = datetime.now(timezone.utc)
         workspace, reviewer, workspace_created, membership_created = _validate_workspace_and_reviewer(
             session,
             workspace_id=workspace_id,
@@ -829,6 +831,17 @@ def execute_migration(
                 )
                 session.add(job)
                 session.flush()
+                if job.status == "OPEN":
+                    record_job_event(
+                        session,
+                        workspace_id=workspace.id,
+                        job_id=job.id,
+                        event_type="OPENED",
+                        actor_id=reviewer.id,
+                        source="import",
+                        occurred_at=import_timestamp,
+                        metadata={"operation": "csv_migration"},
+                    )
                 inserted["jobs"] += 1
             job_id_map[source["legacy_id"]] = job.id
 
@@ -965,6 +978,18 @@ def execute_migration(
                 )
                 session.add(association)
                 session.flush()
+                record_stage_transition(
+                    session,
+                    workspace_id=workspace.id,
+                    job_id=job_id,
+                    candidate_id=candidate_id,
+                    from_stage=None,
+                    to_stage=association.stage,
+                    actor_id=reviewer.id,
+                    source="import",
+                    occurred_at=import_timestamp,
+                    metadata={"operation": "csv_migration"},
+                )
                 inserted["job_candidates"] += 1
             pair_map[(evaluation["job_id"], evaluation["candidate_id"])] = association.id
 

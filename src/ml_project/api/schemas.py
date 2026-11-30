@@ -208,6 +208,52 @@ class JobRequest(BaseModel):
         return normalized
 
 
+class JobDocumentDraft(BaseModel):
+    """Structured job fields extracted from an uploaded document for review."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = None
+    description: str | None = None
+    required_skills: list[str] = Field(default_factory=list)
+    employment_type: str | None = None
+    location: str | None = None
+    minimum_experience_years: int | None = Field(default=None, ge=0)
+    extracted_text: str = ""
+    extraction_notes: list[str] = Field(default_factory=list)
+
+
+class JobDocumentImportResponse(BaseModel):
+    parsed_job: JobDocumentDraft | None
+
+
+class CandidateImportPreviewRow(BaseModel):
+    row_number: int
+    full_name: str
+    email: str
+    current_title: str | None
+    summary: str
+    experience_years: int | None
+    location: str | None
+    skills: list[str]
+    linkedin_url: str | None
+    errors: list[str]
+    existing_candidate_id: UUID | None = None
+    already_assigned: bool = False
+
+
+class CandidateImportPreviewResponse(BaseModel):
+    headers: list[str]
+    mapping: dict[str, str]
+    rows: list[CandidateImportPreviewRow]
+    summary: dict[str, int]
+
+
+class CandidateImportExecutionResponse(BaseModel):
+    summary: dict[str, int]
+    rows: list[dict[str, object]]
+
+
 class CandidateSkillResponse(BaseModel):
     """Candidate skill details suitable for workspace members."""
 
@@ -468,6 +514,75 @@ class EvaluationNoteResponse(BaseModel):
     note: str
 
 
+class LegacyIdConfirmRequest(BaseModel):
+    """Human-confirmed legacy ID mapping for an unmapped job or candidate."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID
+    legacy_id: str = Field(min_length=1, max_length=100)
+
+
+class ReviewProgressEntry(BaseModel):
+    """Per-job review completion counts for measurability."""
+
+    job_id: UUID
+    legacy_job_id: str | None
+    job_title: str
+    total_pairs: int
+    reviewed_pairs: int
+    pending_pairs: int
+    completion_percent: float
+
+
+class LabelDistributionEntry(BaseModel):
+    """Verified label counts by relevance class in one workspace."""
+
+    label: int
+    count: int
+
+
+class ReconciliationIssueEntry(BaseModel):
+    """A reconciliation issue visible to workspace members (no PII)."""
+
+    kind: str
+    job_id: str
+    candidate_id: str
+    detail: str
+
+
+class DatasetReadinessResponse(BaseModel):
+    """Workspace-scoped label-collection readiness metrics for ML planning.
+
+    ``reviewed_pairs`` counts distinct job-candidate associations with at
+    least one reviewed label in the workspace. Multiple reviewer labels for
+    one association count as one reviewed pair.
+    ``conflict_free_verified_pairs`` counts only labels that canonical
+    reconciliation verified as conflict-free. Disputed or cross-source
+    conflicts must not be treated as clean training data.
+    """
+
+    total_pairs: int
+    reviewed_pairs: int
+    pending_pairs: int
+    completion_percent: float
+    label_distribution: list[LabelDistributionEntry]
+    conflict_free_label_distribution: list[LabelDistributionEntry]
+    conflict_free_verified_pairs: int
+    conflicts_total: int
+    conflicts: list[ReconciliationIssueEntry]
+    reconciliation_alert: str | None = None
+    jobs_total: int
+    jobs_complete: int
+    jobs_incomplete: list[ReviewProgressEntry]
+    unmapped_records: list[ReconciliationIssueEntry]
+    duplicate_pairs: int
+    target_verified_pairs: int = 300
+    target_class2_examples: int = 50
+    target_complete_job_groups: int = 20
+    target_jobs: int = 20
+
+
 class EvaluationResponse(BaseModel):
     """Workspace evaluation entry; a missing label represents an unreviewed pair."""
 
@@ -527,7 +642,6 @@ class MatchScoreDistributionResponse(BaseModel):
 
 class EvaluationUpsertRequest(BaseModel):
     """Update the authenticated reviewer's label and optionally one of their notes."""
-
     workspace_id: UUID
     job_id: UUID
     candidate_id: UUID
@@ -555,3 +669,274 @@ class EvaluationUpsertRequest(BaseModel):
         if self.note_id is not None and self.note is None:
             raise ValueError("A note is required when updating an existing note.")
         return self
+
+
+# ---------------------------------------------------------------------------
+# AI Matching Center (experimental capability surface)
+# ---------------------------------------------------------------------------
+
+
+class CapabilityStatusResponse(BaseModel):
+    """Readiness of one ML capability, including its honest state."""
+
+    key: str
+    name: str
+    purpose: str
+    method: str
+    state: Literal[
+        "available",
+        "experimental",
+        "not_trained",
+        "blocked_insufficient_data",
+        "unavailable_dependency",
+        "unavailable_model",
+        "unavailable_integrity",
+        "trainable",
+    ]
+    trained: bool
+    evaluated: bool
+    integration: str
+    limitations: list[str] = Field(default_factory=list)
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CapabilityCatalogResponse(BaseModel):
+    workspace_id: UUID
+    baseline: dict[str, Any]
+    capabilities: list[CapabilityStatusResponse]
+    registry: dict[str, Any]
+    dataset: dict[str, Any] = Field(default_factory=dict)
+
+
+class SuitabilityPredictRequest(BaseModel):
+    workspace_id: UUID
+    job_id: UUID
+
+
+class RankingEntryResponse(BaseModel):
+    rank: int
+    candidate_id: UUID
+    candidate_name: str | None = None
+    predicted_class: str | None = None
+    expected_relevance: float
+    explanation_components: dict[str, Any] = Field(default_factory=dict)
+    rationale: list[str] = Field(default_factory=list)
+    tie_break_explanation: str
+
+
+class RankingResponse(BaseModel):
+    capability: str
+    state: Literal["not_trained", "trainable", "experimental", "unavailable"]
+    model_kind: Literal["heuristic"]
+    basis: str
+    readiness: dict[str, Any]
+    limitations: list[str] = Field(default_factory=list)
+    entries: list[RankingEntryResponse]
+
+
+class SemanticStatusResponse(BaseModel):
+    capability: str
+    state: Literal[
+        "experimental",
+        "unavailable_dependency",
+        "unavailable_model",
+    ]
+    provider_module: str
+    model_name: str
+    dependency_available: bool
+    model_weights_available: bool
+    available: bool
+    evaluated: bool
+    evaluation_status: Literal[
+        "evaluated",
+        "not_evaluated",
+        "invalid_report",
+        "model_mismatch",
+        "fingerprint_mismatch",
+    ]
+    baseline: str
+    install_hint: str | None = None
+    weights_error: str | None = None
+    resource_note: str | None = None
+    provisioning_instructions: str | None = None
+    evaluation_report: dict[str, Any] = Field(default_factory=dict)
+
+
+class SemanticCompareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID
+    job_id: UUID
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class SemanticCompareResponse(BaseModel):
+    capability: str
+    state: str
+    model_name: str | None = None
+    n_candidates: int = 0
+    pairs: list[dict[str, Any]] = Field(default_factory=list)
+    semantic_ranking: list[UUID] = Field(default_factory=list)
+    tfidf_ranking: list[dict[str, Any]] = Field(default_factory=list)
+    ranking_overlap_at_5: float | None = None
+    pearson_correlation: float | None = None
+    inference_latency_ms: float | None = None
+    evaluation_status: str
+    limitations: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    reason: str | None = None
+    install_hint: str | None = None
+
+
+class TimeToHireAnalyticsResponse(BaseModel):
+    capability: str
+    state: Literal["descriptive_only", "insufficient_history"]
+    prediction_available: bool
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    coverage: dict[str, Any] = Field(default_factory=dict)
+    blockers: list[str] = Field(default_factory=list)
+
+
+class LifecycleTimelineResponse(BaseModel):
+    job_id: UUID
+    workspace_id: UUID
+    events: list[dict[str, Any]] = Field(default_factory=list)
+    available: bool
+    message: str | None = None
+
+
+class SuitabilitySignals(BaseModel):
+    matched_skills: list[str] = Field(default_factory=list)
+    missing_skills: list[str] = Field(default_factory=list)
+    skill_coverage_percent: float
+    experience_gap: float | None = None
+    experience_unknown: bool
+    tfidf_similarity: float
+    location_compatibility: str
+
+
+class SuitabilityPredictionResponse(BaseModel):
+    candidate_id: UUID
+    candidate_name: str
+    predicted_label: int = Field(ge=0, le=2)
+    predicted_class: str
+    class_probabilities: dict[str, float] = Field(default_factory=dict)
+    expected_relevance: float
+    max_probability: float | None = None
+    signals: SuitabilitySignals
+    rationale: list[str] = Field(default_factory=list)
+
+
+class SuitabilityResponse(BaseModel):
+    capability: str
+    state: str
+    model_version_id: str
+    algorithm: str
+    lifecycle_status: str
+    dataset_fingerprint: str
+    feature_schema_version: str
+    feature_columns: list[str]
+    validation_strategy: str
+    fold_count: int
+    cross_validation_metrics: dict[str, Any]
+    artifact_sha256: str | None = None
+    predictions: list[SuitabilityPredictionResponse]
+    class_labels: dict[int, str]
+    uncalibrated_probabilities: bool
+    human_review_required: bool
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SegmentationSegmentResponse(BaseModel):
+    segment: int
+    label: str
+    size: int
+    profiles: dict[str, float]
+    candidate_ids: list[UUID] = Field(default_factory=list)
+    candidate_names: list[str] = Field(default_factory=list)
+
+
+class SegmentationAssignmentResponse(BaseModel):
+    candidate_id: UUID
+    candidate_name: str
+    segment: int
+    segment_label: str
+
+
+class SegmentationResponse(BaseModel):
+    capability: str
+    state: str
+    n_candidates: int
+    n_clusters: int
+    silhouette_score: float | None = None
+    features: list[dict[str, str]]
+    segments: list[SegmentationSegmentResponse]
+    assignments: list[SegmentationAssignmentResponse]
+    excluded_attributes: list[str]
+    stability_note: str
+    warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Dashboard overview (workspace-scoped, read-only)
+# ---------------------------------------------------------------------------
+
+
+class DashboardKpisResponse(BaseModel):
+    active_jobs: int
+    total_candidates: int
+    matches: int
+    reviewed: int
+    pending_review: int
+
+
+class DashboardActivityPointResponse(BaseModel):
+    date: str
+    matches: int
+    reviewed: int
+
+
+class DashboardJobCountResponse(BaseModel):
+    job_id: UUID
+    title: str
+    count: int
+
+
+class DashboardPipelineStageResponse(BaseModel):
+    stage: str
+    count: int
+
+
+class DashboardRecentJobResponse(BaseModel):
+    job_id: UUID
+    title: str
+    status: str
+    candidate_count: int
+    updated_at: datetime
+
+
+class DashboardRecentCandidateResponse(BaseModel):
+    candidate_id: UUID
+    full_name: str
+    current_title: str | None = None
+    created_at: datetime
+
+
+class DashboardRecentActivityResponse(BaseModel):
+    id: UUID
+    action: str
+    entity_type: str
+    created_at: datetime
+
+
+class DashboardOverviewResponse(BaseModel):
+    workspace_id: UUID
+    kpis: DashboardKpisResponse
+    activity: list[DashboardActivityPointResponse]
+    candidates_per_job: list[DashboardJobCountResponse]
+    pipeline: list[DashboardPipelineStageResponse]
+    recent_jobs: list[DashboardRecentJobResponse]
+    recent_candidates: list[DashboardRecentCandidateResponse]
+    recent_activity: list[DashboardRecentActivityResponse]
+    ai_capabilities: list[CapabilityStatusResponse]
+    dataset: dict[str, Any] = Field(default_factory=dict)

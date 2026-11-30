@@ -1,270 +1,237 @@
-import { useAuth } from '../features/auth/AuthContext'
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { fetchJobs, fetchCandidates, fetchEvaluations, fetchHealth, fetchMatchScoreDistribution } from '../features/dashboard/api'
-import Sidebar from '../components/layout/Sidebar'
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell } from 'recharts'
-import { ArrowUpRight, BriefcaseBusiness, CircleDashed, Users, Sparkles } from 'lucide-react'
+import {
+  Activity, ArrowUpRight, BrainCircuit, BriefcaseBusiness, CalendarDays,
+  CircleDashed, ClipboardCheck, Cpu, Layers3, ListFilter,
+  Sparkles, Users,
+} from 'lucide-react'
+import {
+  Area, AreaChart, Bar, BarChart, Cell, Pie, PieChart, ResponsiveContainer,
+  Tooltip, XAxis, YAxis,
+} from 'recharts'
+import { Link } from 'react-router-dom'
+import { useAuth } from '../features/auth/AuthContext'
+import { ErrorState, LoadingState } from '../components/shared/Primitives'
+import ApplicationShell from '../components/layout/ApplicationShell'
+import {
+  fetchDashboardOverview, fetchHealth, fetchMatchScoreDistribution,
+  type DashboardOverview, type MatchScoreMetricDistribution,
+} from '../features/dashboard/api'
+
+const tooltipStyle = {
+  background: '#111a2b',
+  border: '1px solid rgba(148, 163, 184, .22)',
+  borderRadius: 10,
+  color: '#e2e8f0',
+  fontSize: 12,
+}
+
+const capabilityIcons = {
+  suitability: BrainCircuit,
+  ranking: ListFilter,
+  segmentation: Layers3,
+  semantic_matching: Sparkles,
+  time_to_hire: CalendarDays,
+} as const
 
 export default function DashboardPage() {
   const { selectedWorkspace } = useAuth()
   const wsId = selectedWorkspace?.workspace_id
-
-  const jobsQ = useQuery({ queryKey: ['jobs', wsId], queryFn: () => fetchJobs(wsId!), enabled: !!wsId })
-  const candsQ = useQuery({ queryKey: ['candidates', wsId], queryFn: () => fetchCandidates(wsId!), enabled: !!wsId })
-  const evalsQ = useQuery({ queryKey: ['evaluations', wsId], queryFn: () => fetchEvaluations(wsId!), enabled: !!wsId })
-  const scoreDistributionQ = useQuery({
+  const overviewQ = useQuery({
+    queryKey: ['dashboard-overview', wsId],
+    queryFn: () => fetchDashboardOverview(wsId!),
+    enabled: !!wsId,
+    staleTime: 30_000,
+  })
+  const scoresQ = useQuery({
     queryKey: ['match-score-distribution', wsId],
     queryFn: () => fetchMatchScoreDistribution(wsId!),
     enabled: !!wsId,
+    staleTime: 30_000,
   })
   const healthQ = useQuery({ queryKey: ['health'], queryFn: fetchHealth, staleTime: 30_000 })
 
   if (!wsId) return <div className="p-6 text-slate-200">Select a workspace.</div>
+  if (overviewQ.isLoading || scoresQ.isLoading) return <DashboardFrame><LoadingState label="Loading workspace intelligence..." /></DashboardFrame>
+  if (overviewQ.isError || scoresQ.isError || !overviewQ.data || !scoresQ.data) {
+    return <DashboardFrame><ErrorState title="Unable to load dashboard data" description="Please refresh the page and try again." /></DashboardFrame>
+  }
 
-  const jobs = jobsQ.data ?? []
-  const cands = candsQ.data ?? []
-  const evals = evalsQ.data ?? []
-
-  const activeJobs = jobs.filter(j => ['OPEN', 'ACTIVE'].includes(String(j.status ?? '').toUpperCase())).length
-  const totalCandidates = cands.length
-  const pairs = jobs.reduce((total, job) => total + job.candidate_count, 0)
-  const reviewed = evals.filter(e => e.review_status === 'reviewed').length
-  const pending = evals.filter(e => e.review_status === 'needs_human_review').length
-
-  const perJob = jobs.map(job => ({ job: job.title, count: job.candidate_count }))
-  const perJobChartHeight = chartHeight(perJob)
-
-  const evalStatus = [
-    { name: 'Reviewed', value: reviewed },
-    { name: 'Pending', value: pending },
-  ]
-
-  const loading = jobsQ.isLoading || candsQ.isLoading || evalsQ.isLoading || scoreDistributionQ.isLoading
-  const error = jobsQ.isError || candsQ.isError || evalsQ.isError || scoreDistributionQ.isError
-  const apiStatus = healthQ.isLoading
-    ? 'Checking API'
-    : healthQ.isError || healthQ.data?.status !== 'ok'
-      ? 'API unavailable'
-      : 'API online'
+  const overview = overviewQ.data
+  const apiOnline = !healthQ.isError && healthQ.data?.status === 'ok'
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
-      <main className="min-w-0 flex-1 p-4 md:p-6">
-        <div className="page-shell">
-          <div className="page-header">
-            <div>
-              <p className="text-xs font-semibold uppercase tracking-[0.25em] text-slate-400">Overview</p>
-              <h1 className="page-title">Dashboard</h1>
-            </div>
-            <div className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-sm ${
-              apiStatus === 'API online'
-                ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-200'
-                : 'border-amber-500/25 bg-amber-500/10 text-amber-200'
-            }`}>
-              <Sparkles size={16} />
-              <span>{apiStatus}</span>
-            </div>
-          </div>
-
-          {loading && <p className="text-slate-300">Loading...</p>}
-          {error && <p className="text-red-300">Failed to load data.</p>}
-          {!loading && !error && (
-            <>
-              <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-5">
-                <Kpi label="Active Jobs" value={activeJobs} icon={BriefcaseBusiness} accent="from-indigo-500/25 to-indigo-500/5" />
-                <Kpi label="Total Candidates" value={totalCandidates} icon={Users} accent="from-cyan-500/25 to-cyan-500/5" />
-                <Kpi label="Matches" value={pairs} icon={ArrowUpRight} accent="from-emerald-500/25 to-emerald-500/5" />
-                <Kpi label="Reviewed" value={reviewed} icon={CircleDashed} accent="from-violet-500/25 to-violet-500/5" />
-                <Kpi label="Pending" value={pending} icon={Sparkles} accent="from-amber-500/25 to-amber-500/5" />
-              </div>
-
-              <div className="mt-6 grid gap-4 xl:grid-cols-2">
-                <div className="panel p-4 md:p-5">
-                  <h2 className="section-title">Candidates per Job</h2>
-                  <div className="min-w-0" style={{ height: perJobChartHeight }}>
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={perJob} layout="vertical" margin={{ top: 8, right: 12, left: 2, bottom: 4 }} barCategoryGap={16}>
-                        <XAxis type="number" stroke="#94a3b8" tickLine={false} axisLine={false} height={24} />
-                        <YAxis dataKey="job" type="category" width={132} interval={0} stroke="#cbd5e1" tickLine={false} axisLine={false} tick={<JobAxisTick />} />
-                        <Tooltip cursor={false} contentStyle={{ backgroundColor: '#111827', color: '#e2e8f0', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12 }} />
-                        <Bar dataKey="count" fill="#6366f1" activeBar={{ fill: '#818cf8' }} barSize={18} radius={[0, 8, 8, 0]} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  </div>
-                </div>
-
-                <div className="panel p-4 md:p-5">
-                  <h2 className="section-title">Evaluation Status</h2>
-                  <div className="h-64">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <PieChart>
-                        <Pie data={evalStatus} dataKey="value" nameKey="name" innerRadius={44} outerRadius={72} paddingAngle={4}>
-                          {evalStatus.map((_, i) => <Cell key={i} fill={i === 0 ? '#6366f1' : '#38bdf8'} />)}
-                        </Pie>
-                        <Tooltip contentStyle={{ backgroundColor: '#111827', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12 }} />
-                      </PieChart>
-                    </ResponsiveContainer>
-                  </div>
-                  <div aria-label="Evaluation status legend" className="mt-2 flex flex-wrap gap-x-6 gap-y-2 text-sm text-slate-300">
-                    {evalStatus.map((item, index) => (
-                      <div key={item.name} className="flex items-center gap-2">
-                        <span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${index === 0 ? 'bg-indigo-500' : 'bg-sky-400'}`} />
-                        <span>{item.name}: {item.value}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              <div className="panel mt-6 p-4 md:p-5">
-                <h2 className="section-title">Match score distribution</h2>
-                {scoreDistributionQ.data && (
-                  <div className="grid gap-6 xl:grid-cols-2">
-                    <ScoreDistributionChart
-                      title="Experimental Combined Score Distribution"
-                      distribution={scoreDistributionQ.data.experimental_combined_score}
-                      note="Experimental weighted score; not a probability of hiring success or an automatic recommendation."
-                    />
-                    <ScoreDistributionChart
-                      title="TF-IDF Similarity Distribution"
-                      distribution={scoreDistributionQ.data.tfidf_similarity}
-                      note="Persisted cosine similarity displayed on a 0–100 scale."
-                    />
-                  </div>
-                )}
-              </div>
-
-              <div className="mt-6 grid gap-4 xl:grid-cols-2">
-                <div className="panel p-4 md:p-5">
-                  <h2 className="section-title">Recent jobs</h2>
-                  <table className="table-shell">
-                    <tbody>
-                      {jobs.slice(0, 5).map(j => (
-                        <tr key={j.job_id}>
-                          <td className="font-medium text-slate-100">{j.title}</td>
-                          <td className="text-right"><span className="status-pill neutral">{j.status}</span></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {jobs.length === 0 && <p className="text-sm text-slate-400">No jobs.</p>}
-                </div>
-
-                <div className="panel p-4 md:p-5">
-                  <h2 className="section-title">Recent candidates</h2>
-                  <table className="table-shell">
-                    <tbody>
-                      {cands.slice(0, 5).map(c => (
-                        <tr key={c.candidate_id}>
-                          <td className="font-medium text-slate-100">{c.full_name}</td>
-                          <td className="text-right text-slate-400">{c.current_title ?? '—'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {cands.length === 0 && <p className="text-sm text-slate-400">No candidates.</p>}
-                </div>
-              </div>
-            </>
-          )}
+    <DashboardFrame>
+      <header className="dashboard-topbar">
+        <div>
+          <p className="dashboard-kicker">Workspace</p>
+          <h1 className="dashboard-greeting">Recruitment Overview</h1>
+          <p className="dashboard-subtitle">A current view of jobs, candidates, matching, and review activity</p>
         </div>
-      </main>
-    </div>
+        <div className="flex items-center gap-2">
+          <span className={`dashboard-api-state ${apiOnline ? 'is-online' : 'is-offline'}`}>
+            <span className="dashboard-status-dot" />{healthQ.isLoading ? 'Checking API' : apiOnline ? 'API online' : 'API unavailable'}
+          </span>
+          <span className="dashboard-period"><CalendarDays size={15} /> Last 30 days</span>
+        </div>
+      </header>
+
+      <section aria-label="Recruitment key performance indicators" className="dashboard-kpi-grid">
+        <Kpi label="Active Jobs" detail="Open roles" value={overview.kpis.active_jobs} icon={BriefcaseBusiness} tone="violet" to="/jobs" />
+        <Kpi label="Total Candidates" detail="Workspace profiles" value={overview.kpis.total_candidates} icon={Users} tone="blue" to="/candidates" />
+        <Kpi label="Matches" detail="Job-candidate pairs" value={overview.kpis.matches} icon={Layers3} tone="green" to="/matching" />
+        <Kpi label="Reviewed" detail="Evaluation labels" value={overview.kpis.reviewed} icon={ClipboardCheck} tone="pink" to="/evaluations" />
+        <Kpi label="Pending Review" detail="Needs human review" value={overview.kpis.pending_review} icon={CircleDashed} tone="amber" to="/evaluations" />
+      </section>
+
+      <section className="dashboard-row dashboard-primary-row">
+        <DashboardCard className="dashboard-activity-card" eyebrow="Last 30 days" title="Hiring Activity">
+          <ActivityChart activity={overview.activity} />
+        </DashboardCard>
+        <DashboardCard title="Evaluation Status">
+          <EvaluationStatus reviewed={overview.kpis.reviewed} pending={overview.kpis.pending_review} />
+        </DashboardCard>
+        <DashboardCard title="Candidates per Job" action={{ label: 'View jobs', to: '/jobs' }}>
+          <CandidateCoverage jobs={overview.candidates_per_job} />
+        </DashboardCard>
+      </section>
+
+      <section className="dashboard-row dashboard-secondary-row">
+        <DashboardCard title="Match Score Distribution">
+          <ScoreDistribution distribution={scoresQ.data.experimental_combined_score} />
+        </DashboardCard>
+        <DashboardCard title="Recruitment Pipeline" action={{ label: 'View pipeline', to: '/pipeline' }}>
+          <PipelineFunnel pipeline={overview.pipeline} />
+        </DashboardCard>
+        <DashboardCard title="AI Matching Suite" action={{ label: 'View models', to: '/matching' }}>
+          <CapabilitySummary capabilities={overview.ai_capabilities} />
+        </DashboardCard>
+      </section>
+
+      <section className="dashboard-row dashboard-bottom-row">
+        <DashboardCard title="Recent Jobs" action={{ label: 'View all', to: '/jobs' }}>
+          <RecentJobs jobs={overview.recent_jobs} />
+        </DashboardCard>
+        <DashboardCard title="Recent Candidates" action={{ label: 'View all', to: '/candidates' }}>
+          <RecentCandidates candidates={overview.recent_candidates} />
+        </DashboardCard>
+        <DashboardCard title="Recent Recruitment Activity">
+          <RecentActivity items={overview.recent_activity} />
+        </DashboardCard>
+      </section>
+    </DashboardFrame>
   )
 }
 
-function ScoreDistributionChart({
-  title,
-  distribution,
-  note,
+function DashboardFrame({ children }: { children: React.ReactNode }) {
+  return <ApplicationShell><main className="min-w-0 flex-1 p-4 md:p-6"><div className="page-shell dashboard-canvas">{children}</div></main></ApplicationShell>
+}
+
+function DashboardCard({
+  title, eyebrow, action, className = '', children,
 }: {
   title: string
-  distribution: {
-    score_scale: string
-    total_scored_matches: number
-    buckets: { range: string; count: number }[]
-  }
-  note: string
+  eyebrow?: string
+  action?: { label: string; to: string }
+  className?: string
+  children: React.ReactNode
 }) {
-  return (
-    <section aria-label={title} className="min-w-0">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 className="text-sm font-semibold text-slate-100">{title}</h3>
-        <span className="text-xs text-slate-400">Total scored matches: {distribution.total_scored_matches}</span>
+  return <section className={`dashboard-card ${className}`}>
+    <header className="dashboard-card-head">
+      <div>
+        {eyebrow && <p className="dashboard-card-eyebrow">{eyebrow}</p>}
+        <h2>{title}</h2>
       </div>
-      <p className="mt-1 text-xs text-slate-400">{note}</p>
-      {distribution.total_scored_matches === 0 ? (
-        <p className="mt-4 rounded-xl border border-slate-700/70 bg-slate-900/50 p-4 text-sm text-slate-300">
-          No persisted scores are available yet.
-        </p>
-      ) : (
-        <div className="mt-3 h-56 min-w-0">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={distribution.buckets} layout="vertical" margin={{ top: 4, right: 12, left: 4, bottom: 4 }}>
-              <XAxis type="number" allowDecimals={false} stroke="#94a3b8" tickLine={false} axisLine={false} />
-              <YAxis dataKey="range" type="category" width={58} stroke="#cbd5e1" tickLine={false} axisLine={false} />
-              <Tooltip
-                cursor={false}
-                formatter={(value) => [`${value ?? 0} matches`, 'Count']}
-                labelFormatter={label => `Score range: ${label}`}
-                contentStyle={{ backgroundColor: '#111827', color: '#e2e8f0', border: '1px solid rgba(148,163,184,0.2)', borderRadius: 12 }}
-              />
-              <Bar dataKey="count" name="Matches" fill="#38bdf8" activeBar={{ fill: '#7dd3fc' }} barSize={20} radius={[0, 8, 8, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
-      )}
-    </section>
-  )
+      {action ? <Link to={action.to} className="dashboard-card-link">{action.label}<ArrowUpRight size={14} /></Link> : <span className="dashboard-card-info" aria-label={`${title} information`}>i</span>}
+    </header>
+    {children}
+  </section>
 }
 
-function Kpi({ label, value, icon: Icon, accent }: { label: string; value: number; icon: any; accent: string }) {
-  return (
-    <div className="metric-card overflow-hidden">
-      <div className={`mb-4 flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br ${accent}`}>
-        <Icon size={18} className="text-white" />
-      </div>
-      <span className="metric-label">{label}</span>
-      <p className="metric-value">{value}</p>
+function Kpi({ label, detail, value, icon: Icon, tone, to }: { label: string; detail?: string; value: number; icon: typeof Users; tone: string; to: string }) {
+  return <Link to={to} className="dashboard-kpi-card">
+    <span className={`dashboard-kpi-icon is-${tone}`}><Icon size={21} /></span>
+    <div><p>{label}</p><strong>{value}</strong>{detail && <small>{detail}</small>}</div>
+  </Link>
+}
+
+function ActivityChart({ activity }: { activity: DashboardOverview['activity'] }) {
+  const points = useMemo(() => activity, [activity])
+  if (!activity.some(point => point.matches || point.reviewed)) return <Empty label="No match or reviewed activity in the last 30 days." />
+  return <div className="dashboard-line-chart">
+    <div className="dashboard-chart-legend"><span><i className="legend-violet" />Matches</span><span><i className="legend-blue" />Reviewed</span></div>
+    <ResponsiveContainer width="100%" height="100%">
+      <AreaChart data={points} margin={{ top: 16, right: 8, left: -22, bottom: 0 }}>
+        <defs>
+          <linearGradient id="matchFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#8b5cf6" stopOpacity=".42" /><stop offset="100%" stopColor="#8b5cf6" stopOpacity="0" /></linearGradient>
+          <linearGradient id="reviewFill" x1="0" x2="0" y1="0" y2="1"><stop offset="0%" stopColor="#38bdf8" stopOpacity=".25" /><stop offset="100%" stopColor="#38bdf8" stopOpacity="0" /></linearGradient>
+        </defs>
+        <XAxis dataKey="date" tickFormatter={value => formatShortDate(String(value))} interval={4} tickLine={false} axisLine={false} tick={{ fill: '#718096', fontSize: 10 }} />
+        <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: '#718096', fontSize: 10 }} />
+        <Tooltip contentStyle={tooltipStyle} labelFormatter={value => formatLongDate(String(value))} />
+        <Area type="monotone" dataKey="matches" stroke="#9b67ff" fill="url(#matchFill)" strokeWidth={2} />
+        <Area type="monotone" dataKey="reviewed" stroke="#35a7ff" fill="url(#reviewFill)" strokeWidth={2} />
+      </AreaChart>
+    </ResponsiveContainer>
+  </div>
+}
+
+function EvaluationStatus({ reviewed, pending }: { reviewed: number; pending: number }) {
+  const total = reviewed + pending
+  if (!total) return <Empty label="No evaluations have been recorded yet." action={<Link className="dashboard-empty-link" to="/evaluations">Open Evaluations <ArrowUpRight size={13} /></Link>} />
+  const items = [{ name: 'Reviewed', value: reviewed, color: '#8b5cf6' }, { name: 'Pending', value: pending, color: '#38bdf8' }]
+  return <div className="dashboard-donut-layout">
+       <div className="dashboard-donut">
+       <ResponsiveContainer width="100%" height="100%"><PieChart><Tooltip contentStyle={tooltipStyle} /><Pie data={items} dataKey="value" innerRadius={48} outerRadius={70} startAngle={90} endAngle={-270} paddingAngle={2}>{items.map(item => <Cell key={item.name} fill={item.color} />)}</Pie></PieChart></ResponsiveContainer>
+      <div><strong>{total}</strong><span>Total</span></div>
     </div>
-  )
+    <div className="dashboard-eval-legend">{items.map(item => <p key={item.name}><i style={{ background: item.color }} />{item.name}<strong>{item.value}</strong><span>{Math.round((item.value / total) * 100)}%</span></p>)}</div>
+  </div>
 }
 
-function JobAxisTick({ x = 0, y = 0, payload }: { x?: number; y?: number; payload?: { value?: string | number } }) {
-  const lines = wrapJobTitle(String(payload?.value ?? ''))
-  const startDy = -((lines.length - 1) * 13) / 2
-  return (
-    <text x={x - 8} y={y} textAnchor="end" fill="#cbd5e1" fontSize={12}>
-      {lines.map((line, index) => (
-        <tspan key={`${line}-${index}`} x={x - 8} dy={index === 0 ? startDy : 13}>{line}</tspan>
-      ))}
-    </text>
-  )
+function CandidateCoverage({ jobs }: { jobs: DashboardOverview['candidates_per_job'] }) {
+  if (!jobs.length) return <Empty label="No jobs in this workspace yet." />
+  return <div className="dashboard-bar-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={jobs} layout="vertical" margin={{ top: 5, right: 15, left: 10, bottom: 0 }} barCategoryGap={13}><XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: '#718096', fontSize: 10 }} /><YAxis dataKey="title" type="category" width={142} tickLine={false} axisLine={false} tick={{ fill: '#cbd5e1', fontSize: 11 }} /><Tooltip cursor={false} contentStyle={tooltipStyle} /><Bar dataKey="count" fill="#6686ff" radius={[0, 5, 5, 0]} barSize={14} /></BarChart></ResponsiveContainer></div>
 }
 
-function wrapJobTitle(title: string, maxCharacters = 17): string[] {
-  const lines: string[] = []
-  for (const word of title.split(/\s+/).filter(Boolean)) {
-    let remaining = word
-    while (remaining.length > maxCharacters) {
-      lines.push(remaining.slice(0, maxCharacters))
-      remaining = remaining.slice(maxCharacters)
-    }
-    const lastLine = lines.at(-1)
-    if (lastLine && lastLine.length + remaining.length + 1 <= maxCharacters) {
-      lines[lines.length - 1] = `${lastLine} ${remaining}`
-    } else if (remaining) {
-      lines.push(remaining)
-    }
-  }
-  return lines.length > 0 ? lines : ['']
+function ScoreDistribution({ distribution }: { distribution: MatchScoreMetricDistribution }) {
+  if (!distribution.total_scored_matches) return <Empty label="No persisted match scores are available yet." />
+  return <><p className="dashboard-chart-note">Total scored matches: {distribution.total_scored_matches}</p><div className="dashboard-score-chart"><ResponsiveContainer width="100%" height="100%"><BarChart data={distribution.buckets} margin={{ top: 22, right: 4, left: -20, bottom: 0 }}><XAxis dataKey="range" tickLine={false} axisLine={false} tick={{ fill: '#9aa8bd', fontSize: 10 }} /><YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: '#718096', fontSize: 10 }} /><Tooltip cursor={{ fill: 'rgba(148,163,184,.05)' }} contentStyle={tooltipStyle} /><Bar dataKey="count" fill="#4e7dff" radius={[5, 5, 0, 0]} barSize={32} /></BarChart></ResponsiveContainer></div></>
 }
 
-function chartHeight(jobs: Array<{ job: string }>): number {
-  const maxLabelLines = jobs.reduce(
-    (maximum, item) => Math.max(maximum, wrapJobTitle(item.job).length),
-    1,
-  )
-  return Math.max(300, jobs.length * Math.max(56, maxLabelLines * 13 + 12))
+function PipelineFunnel({ pipeline }: { pipeline: DashboardOverview['pipeline'] }) {
+  if (!pipeline.some(item => item.count)) return <Empty label="No assigned candidates are in the pipeline yet." action={<Link className="dashboard-empty-link" to="/pipeline">Open Pipeline <ArrowUpRight size={13} /></Link>} />
+  return <div className="dashboard-funnel" aria-label="Recruitment pipeline stages">{pipeline.map((item, index) => <div key={item.stage} className={`dashboard-funnel-row stage-${index}`} title={`${friendlyStage(item.stage)}: ${item.count} candidates`}><span>{friendlyStage(item.stage)}</span><strong>{item.count}</strong></div>)}</div>
 }
+
+function CapabilitySummary({ capabilities }: { capabilities: DashboardOverview['ai_capabilities'] }) {
+  if (!capabilities.length) return <Empty label="No capability status is available." />
+  return <div className="dashboard-capabilities">{capabilities.map(capability => {
+    const Icon = capabilityIcons[capability.key as keyof typeof capabilityIcons] ?? Cpu
+    const analytics = capability.details?.analytics_metrics
+    const coverage = capability.details?.analytics_coverage?.coverage_percentage
+    return <Link to="/matching" key={capability.key} className={`dashboard-capability is-${capability.state}`}><Icon size={18} /><span>{capability.name.replace(' Prediction', '').replace(' Candidate', '')}</span><small>{capability.key === 'time_to_hire' && analytics ? `${analytics.median_time_to_fill_days == null ? 'No fill history' : `Median ${analytics.median_time_to_fill_days}d`} · ${coverage ?? 0}% coverage` : statusLabel(capability.state)}</small></Link>
+  })}</div>
+}
+
+function RecentJobs({ jobs }: { jobs: DashboardOverview['recent_jobs'] }) {
+  if (!jobs.length) return <Empty label="No jobs yet." />
+  return <div className="dashboard-table">{jobs.map(job => <Link key={job.job_id} to={`/jobs/${job.job_id}`}><span><strong>{job.title}</strong><small>{job.candidate_count} candidates</small></span><b className={`dashboard-job-status is-${job.status.toLowerCase()}`}>{friendlyStage(job.status)}</b></Link>)}</div>
+}
+
+function RecentCandidates({ candidates }: { candidates: DashboardOverview['recent_candidates'] }) {
+  if (!candidates.length) return <Empty label="No candidates yet." />
+  return <div className="dashboard-table">{candidates.map(candidate => <Link key={candidate.candidate_id} to={`/candidates/${candidate.candidate_id}`}><span><strong>{candidate.full_name}</strong><small>{candidate.current_title || 'Title unavailable'}</small></span><time>{formatShortDate(candidate.created_at)}</time></Link>)}</div>
+}
+
+function RecentActivity({ items }: { items: DashboardOverview['recent_activity'] }) {
+  if (!items.length) return <Empty label="No recorded recruitment activity yet." />
+  return <div className="dashboard-activity-list">{items.map(item => <div key={item.id}><span><Activity size={13} /></span><p><strong>{humanAction(item.action)}</strong><small>{formatShortDate(item.created_at)} · {item.entity_type}</small></p></div>)}</div>
+}
+
+function Empty({ label, action }: { label: string; action?: React.ReactNode }) { return <div className="dashboard-empty"><p>{label}</p>{action}</div> }
+function formatShortDate(value: string) { const date = new Date(value); return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(date) }
+function formatLongDate(value: string) { const date = new Date(value); return Number.isNaN(date.getTime()) ? 'Activity' : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' }).format(date) }
+function friendlyStage(value: string) { return value.toLowerCase().replace(/_/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase()) }
+function humanAction(action: string) { return action.replace(/[._]/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase()) }
+function statusLabel(state: string) { return friendlyStage(state) }

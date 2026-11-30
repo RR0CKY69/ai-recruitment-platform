@@ -28,6 +28,7 @@ test('focuses dialog actions, traps keyboard focus, and restores focus after Esc
   const trigger = screen.getByRole('button', { name: 'Open confirmation' })
   await user.click(trigger)
   const dialog = screen.getByRole('alertdialog', { name: 'Sign out?' })
+  expect(dialog.closest('.modal-viewport')).toBe(document.body.querySelector('.modal-viewport'))
   const cancel = screen.getByRole('button', { name: 'Cancel' })
   const confirm = screen.getByRole('button', { name: 'Sign Out' })
   await waitFor(() => expect(cancel).toHaveFocus())

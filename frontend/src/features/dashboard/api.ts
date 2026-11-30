@@ -1,4 +1,5 @@
 import { apiClient } from '../../services/apiClient'
+import type { CapabilityState, CapabilityStatus } from '../matching/aiApi'
 
 export interface Job {
   job_id: string
@@ -63,6 +64,38 @@ export interface Evaluation {
   notes?: EvaluationNote[]
   updated_at?: string | null
 }
+export interface ReviewProgress {
+  job_id: string
+  legacy_job_id: string | null
+  job_title: string
+  total_pairs: number
+  reviewed_pairs: number
+  pending_pairs: number
+  completion_percent: number
+}
+export interface ReconciliationIssue {
+  kind: string
+  job_id: string
+  candidate_id: string
+  detail: string
+}
+export interface ReadinessSummary {
+  total_pairs: number
+  reviewed_pairs: number
+  pending_pairs: number
+  completion_percent: number
+  label_distribution: { label: number; count: number }[]
+  jobs_total: number
+  jobs_complete: number
+  jobs_incomplete: ReviewProgress[]
+  unmapped_records: ReconciliationIssue[]
+  conflicts: ReconciliationIssue[]
+  duplicate_pairs: number
+  target_verified_pairs: number
+  target_class2_examples: number
+  target_complete_job_groups: number
+  target_jobs: number
+}
 export interface ApiHealth { status: string }
 export interface MatchScoreBucket { range: string; count: number }
 export interface MatchScoreMetricDistribution {
@@ -73,6 +106,74 @@ export interface MatchScoreMetricDistribution {
 export interface MatchScoreDistribution {
   experimental_combined_score: MatchScoreMetricDistribution
   tfidf_similarity: MatchScoreMetricDistribution
+}
+
+export interface DashboardCapabilityDetails {
+  // Time-to-Hire
+  observed?: Record<string, number>
+  blockers?: string[]
+  target_definition?: string
+  metrics_contract?: string[]
+  analytics_state?: 'descriptive_only' | 'insufficient_history'
+  analytics_metrics?: {
+    open_job_ages?: { job_id: string; title: string; status: string; opened_at: string; age_days: number }[]
+    stage_duration_distributions?: { transition: string; count: number; median_days: number; mean_days: number }[]
+  } & Record<string, unknown>
+  analytics_coverage?: { coverage_percentage?: number } & Record<string, unknown>
+  analytics_blockers?: string[]
+  // Segmentation
+  features?: { name: string; description: string; rationale: string }[]
+  min_candidates?: number
+  workspace_candidates?: number
+  // Ranking
+  feasible_now?: boolean
+  gate?: Record<string, unknown>
+  folds?: unknown[]
+  reason?: string
+  // Semantic matching (same shape as SemanticStatusResponse)
+  dependency_available?: boolean
+  model_weights_available?: boolean
+  provisioning_instructions?: string | null
+  [key: string]: unknown
+}
+
+export type DashboardCapability = Pick<CapabilityStatus, 'key' | 'name' | 'purpose' | 'method' | 'trained' | 'evaluated' | 'integration' | 'limitations'> & {
+  state: CapabilityState
+  details?: DashboardCapabilityDetails
+}
+
+export interface DashboardOverview {
+  workspace_id: string
+  kpis: {
+    active_jobs: number
+    total_candidates: number
+    matches: number
+    reviewed: number
+    pending_review: number
+  }
+  activity: { date: string; matches: number; reviewed: number }[]
+  candidates_per_job: { job_id: string; title: string; count: number }[]
+  pipeline: { stage: string; count: number }[]
+  recent_jobs: {
+    job_id: string
+    title: string
+    status: string
+    candidate_count: number
+    updated_at: string
+  }[]
+  recent_candidates: {
+    candidate_id: string
+    full_name: string
+    current_title: string | null
+    created_at: string
+  }[]
+  recent_activity: {
+    id: string
+    action: string
+    entity_type: string
+    created_at: string
+  }[]
+  ai_capabilities: DashboardCapability[]
 }
 
 interface ApiJob {
@@ -117,6 +218,7 @@ export async function fetchJobs(workspaceId: string): Promise<Job[]> {
 export const fetchHealth = () =>
   apiClient.get<ApiHealth>('/health').then(response => response.data)
 
+
 export async function fetchCandidates(workspaceId: string): Promise<Candidate[]> {
   const { data } = await apiClient.get<ApiCandidate[]>('/candidates', { params: { workspace_id: workspaceId } })
   return data.map(candidate => ({
@@ -142,5 +244,10 @@ export const fetchEvaluations = (workspaceId: string) =>
 
 export const fetchMatchScoreDistribution = (workspaceId: string) =>
   apiClient.get<MatchScoreDistribution>('/matching/score-distribution', {
+    params: { workspace_id: workspaceId },
+  }).then(response => response.data)
+
+export const fetchDashboardOverview = (workspaceId: string) =>
+  apiClient.get<DashboardOverview>('/dashboard/overview', {
     params: { workspace_id: workspaceId },
   }).then(response => response.data)

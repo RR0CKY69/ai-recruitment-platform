@@ -2,6 +2,8 @@
 
 Re-exports the postgres_client fixture from tests.postgres_conftest so it is
 available to all tests under tests/postgres/ without modifying existing files.
+The shared fixture is already restricted to approved local test databases
+(localhost/127.0.0.1 only; remote/cloud hosts rejected by the validator).
 Also provides a JWT test configuration fixture so token creation and
 verification in the PostgreSQL auth tests use the same explicit test
 configuration as the SQLite auth tests.

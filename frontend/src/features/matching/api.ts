@@ -11,7 +11,15 @@ export interface MatchResult {
   location_compatibility: string | null
   semantic_similarity: number | null
   hybrid_score: number | null
-  explanation: { matched_skills?: string[]; missing_skills?: string[]; experience_required?: string; experience_candidate?: string }
+  explanation: {
+    matched_skills?: string[]
+    missing_skills?: string[]
+    experience_required?: string
+    experience_candidate?: string
+    experience_unknown?: boolean
+    location_unknown?: boolean
+    combined_score?: number
+  }
 }
 
 export const runMatching = (workspaceId: string, jobId: string) =>

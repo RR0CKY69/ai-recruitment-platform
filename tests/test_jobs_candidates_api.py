@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 import pytest
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
+from pypdf import PdfReader, PdfWriter
 from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -188,6 +189,84 @@ def _token(client, email):
     )
     assert response.status_code == 200
     return response.json()["access_token"]
+
+
+def test_candidate_csv_preview_and_execution_are_workspace_scoped(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    csv_content = (
+        "name,email_address,title,summary,years_of_experience,skills\n"
+        "CSV Candidate,csv@example.com,Engineer,Builds reliable services,4,Python;SQL\n"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+
+    preview = client.post(
+        "/candidates/import/preview",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("candidates.csv", csv_content, "text/csv")},
+        headers=headers,
+    )
+    assert preview.status_code == 200
+    assert preview.json()["summary"]["valid_rows"] == 1
+    assert preview.json()["mapping"]["full_name"] == "name"
+
+    execute = client.post(
+        "/candidates/import/execute",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("candidates.csv", csv_content, "text/csv")},
+        headers=headers,
+    )
+    assert execute.status_code == 200
+    assert execute.json()["summary"]["created_candidates"] == 1
+
+    cross_workspace = client.post(
+        "/candidates/import/preview",
+        data={"workspace_id": str(records["unassigned_workspace"])},
+        files={"file": ("candidates.csv", csv_content, "text/csv")},
+        headers=headers,
+    )
+    assert cross_workspace.status_code == 403
+
+
+def test_job_candidate_csv_import_creates_and_assigns_without_duplicates(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    csv_content = (
+        "full_name,email,summary\n"
+        "New Assignee,new-assignee@example.com,Ready for assignment\n"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    params = {"workspace_id": str(records["workspace_a"]), "job_id": str(records["job_a"])}
+
+    response = client.post(
+        "/candidates/import/execute",
+        data=params,
+        files={"file": ("candidates.csv", csv_content, "text/csv")},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["summary"]["created_candidates"] == 1
+    assert response.json()["summary"]["new_assignments"] == 1
+
+    repeated = client.post(
+        "/candidates/import/execute",
+        data=params,
+        files={"file": ("candidates.csv", csv_content, "text/csv")},
+        headers=headers,
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["summary"]["existing_candidates"] == 1
+    assert repeated.json()["summary"]["already_assigned"] == 1
+
+
+def test_candidate_csv_template_is_downloadable(workspace_client):
+    client, _factory = workspace_client
+    response = client.get("/candidates/import/template")
+    assert response.status_code == 200
+    assert "full_name,email" in response.text
+    assert "attachment" in response.headers["content-disposition"]
 
 
 def test_member_retrieves_workspace_jobs_with_legacy_and_uuid_ids(workspace_client):
@@ -500,7 +579,237 @@ def test_successful_removal_returns_204_and_candidate_profile_remains(workspace_
     assert profile.json()["full_name"] == "Candidate A"
 
     with factory.begin() as session:
-        assert session.get(JobCandidate, association_id) is None
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None
+        assert preserved.removed_at is not None
+        assert preserved.removed_by_id == records["user_id"]
+
+
+def test_removal_preserves_profile_and_other_job_assignments(workspace_client):
+    """Removing for one job keeps the profile and every other assignment intact."""
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with factory.begin() as session:
+        second_job = Job(
+            workspace_id=records["workspace_a"],
+            title="Second Assignment Role",
+            description="A second role for the same candidate.",
+            status="OPEN",
+        )
+        session.add(second_job)
+        session.flush()
+        second_job_id = second_job.id
+        first_association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records["job_a"],
+            candidate_id=records["candidate_a"],
+        )
+        second_association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=second_job_id,
+            candidate_id=records["candidate_a"],
+        )
+        session.add_all([first_association, second_association])
+        session.flush()
+        first_id = first_association.id
+        second_id = second_association.id
+
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert response.status_code == 204
+
+    with factory.begin() as session:
+        assert session.get(Candidate, records["candidate_a"]) is not None
+        assert session.get(JobCandidate, first_id).removed_at is not None
+        other = session.get(JobCandidate, second_id)
+        assert other is not None and other.removed_at is None
+
+    # The other job's listing still shows the candidate; the first job's does not.
+    first_listing = client.get(
+        f"/jobs/{records['job_a']}/candidates",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    second_listing = client.get(
+        f"/jobs/{second_job_id}/candidates",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert first_listing.json() == []
+    assert [item["candidate_id"] for item in second_listing.json()] == [
+        str(records["candidate_a"])
+    ]
+
+
+    # The candidate profile still reports the surviving assignment.
+    profile = client.get(
+        f"/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert profile.status_code == 200
+    associated_jobs = [item["job_id"] for item in profile.json()["associated_jobs"]]
+    assert str(second_job_id) in associated_jobs
+    assert str(records["job_a"]) not in associated_jobs
+
+
+def test_repeated_removal_is_idempotent(workspace_client):
+    """Repeating a removal succeeds and never rewrites preserved history."""
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    association_id = _create_assignment(
+        factory, records["workspace_a"], records["job_a"], records["candidate_a"]
+    )
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    first = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert first.status_code == 204
+    with factory.begin() as session:
+        removed_at = session.get(JobCandidate, association_id).removed_at
+
+    second = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert second.status_code == 204
+
+    with factory.begin() as session:
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None
+        assert preserved.removed_at == removed_at
+        removal_audits = session.scalar(
+            select(func.count())
+            .select_from(AuditLog)
+            .where(
+                AuditLog.action == "job_candidate.removed",
+                AuditLog.entity_id == association_id,
+            )
+        )
+        assert removal_audits == 1
+
+
+def test_removal_marks_active_shortlist_entry_removed(workspace_client):
+    """An active shortlist entry follows the assignment and is preserved, not deleted."""
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with factory.begin() as session:
+        association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records["job_a"],
+            candidate_id=records["candidate_a"],
+            stage="SHORTLISTED",
+        )
+        session.add(association)
+        session.flush()
+        shortlist = Shortlist(
+            job_candidate_id=association.id, added_by_id=records["user_id"]
+        )
+        session.add(shortlist)
+        session.flush()
+        association_id = association.id
+        shortlist_id = shortlist.id
+
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert response.status_code == 204
+
+    with factory.begin() as session:
+        assert session.get(JobCandidate, association_id).removed_at is not None
+        preserved = session.get(Shortlist, shortlist_id)
+        assert preserved is not None
+        assert preserved.status == "REMOVED"
+
+    shortlists = client.get(
+        "/shortlists",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert shortlists.status_code == 200
+    assert all(
+        item["candidate_id"] != str(records["candidate_a"])
+        for item in shortlists.json()
+    )
+
+
+def test_removal_of_hired_assignment_is_rejected(workspace_client):
+    """Recruitment history is preserved: a HIRED association cannot be removed."""
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    with factory.begin() as session:
+        association = JobCandidate(
+            workspace_id=records["workspace_a"],
+            job_id=records["job_a"],
+            candidate_id=records["candidate_a"],
+            stage="HIRED",
+        )
+        session.add(association)
+        session.flush()
+        association_id = association.id
+
+    response = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers=headers,
+    )
+    assert response.status_code == 409
+
+    with factory.begin() as session:
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None and preserved.removed_at is None
+
+
+def test_reassignment_reactivates_previously_removed_assignment(workspace_client):
+    """Removing then re-adding the same pair restores it (no duplicate rows)."""
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+
+    first = _post_assignment(
+        client, records["job_a"], records["workspace_a"], records["candidate_a"], token
+    )
+    assert first.status_code == 201
+    removed = client.delete(
+        f"/jobs/{records['job_a']}/candidates/{records['candidate_a']}",
+        params={"workspace_id": str(records["workspace_a"])},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert removed.status_code == 204
+    second = _post_assignment(
+        client, records["job_a"], records["workspace_a"], records["candidate_a"], token
+    )
+    assert second.status_code == 201
+
+    with factory.begin() as session:
+        rows = session.scalars(
+            select(JobCandidate).where(
+                JobCandidate.job_id == records["job_a"],
+                JobCandidate.candidate_id == records["candidate_a"],
+            )
+        ).all()
+        assert len(rows) == 1
+        assert rows[0].removed_at is None and rows[0].removed_by_id is None
+        assert rows[0].stage == "SOURCED"
 
 
 def test_duplicate_assignment_is_rejected(workspace_client):
@@ -662,7 +971,7 @@ def test_unauthorized_workspace_access_is_forbidden(workspace_client):
     assert delete.status_code == 403
 
 
-def test_removal_with_dependent_match_result_is_rejected_and_data_preserved(
+def test_removal_with_dependent_match_result_preserves_history(
     workspace_client,
 ):
     client, factory = workspace_client
@@ -704,14 +1013,15 @@ def test_removal_with_dependent_match_result_is_rejected_and_data_preserved(
         headers=headers,
     )
 
-    assert response.status_code == 409
+    assert response.status_code == 204
 
     with factory.begin() as session:
-        assert session.get(JobCandidate, association_id) is not None
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None and preserved.removed_at is not None
         assert session.get(MatchResult, match_result_id) is not None
 
 
-def test_removal_with_dependent_shortlist_is_rejected_and_data_preserved(
+def test_removal_with_dependent_shortlist_preserves_history(
     workspace_client,
 ):
     client, factory = workspace_client
@@ -746,14 +1056,15 @@ def test_removal_with_dependent_shortlist_is_rejected_and_data_preserved(
         headers=headers,
     )
 
-    assert response.status_code == 409
+    assert response.status_code == 204
 
     with factory.begin() as session:
-        assert session.get(JobCandidate, association_id) is not None
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None and preserved.removed_at is not None
         assert session.get(Shortlist, shortlist_id) is not None
 
 
-def test_removal_with_dependent_evaluation_label_is_rejected_and_data_preserved(
+def test_removal_with_dependent_evaluation_label_preserves_history(
     workspace_client,
 ):
     client, factory = workspace_client
@@ -790,10 +1101,11 @@ def test_removal_with_dependent_evaluation_label_is_rejected_and_data_preserved(
         headers=headers,
     )
 
-    assert response.status_code == 409
+    assert response.status_code == 204
 
     with factory.begin() as session:
-        assert session.get(JobCandidate, association_id) is not None
+        preserved = session.get(JobCandidate, association_id)
+        assert preserved is not None and preserved.removed_at is not None
         assert session.get(EvaluationLabel, label_id) is not None
 
 
@@ -2355,6 +2667,141 @@ def test_resume_upload_valid_docx(workspace_client):
     assert body["parsed_candidate"] is not None
     draft = body["parsed_candidate"]
     assert draft["email"] == "jane.smith@example.test"
+
+
+def test_job_document_import_returns_editable_draft_without_creating_job(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    content, filename, content_type = _make_docx_file(
+        "Senior Python Engineer\nRemote\n5 years experience\nPython, Docker, AWS\nBuild reliable services."
+    )
+
+    before = len(client.get("/jobs", params={"workspace_id": str(records["workspace_a"])}, headers={"Authorization": f"Bearer {token}"}).json())
+    response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": (filename, io.BytesIO(content), content_type)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    draft = response.json()["parsed_job"]
+    assert draft["title"] == "Senior Python Engineer"
+    assert "Python" in draft["required_skills"]
+    after = len(client.get("/jobs", params={"workspace_id": str(records["workspace_a"])}, headers={"Authorization": f"Bearer {token}"}).json())
+    assert after == before
+
+
+def test_job_document_import_extracts_valid_pdf(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    content, filename, content_type = _make_pdf_file(
+        "Platform Engineer\nRemote\n6 years experience\nPython, AWS\nOwns platform reliability."
+    )
+
+    response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": (filename, content, content_type)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200
+    draft = response.json()["parsed_job"]
+    assert draft["title"] == "Platform Engineer"
+    assert draft["minimum_experience_years"] == 6
+    assert "Python" in draft["required_skills"]
+
+
+def test_job_document_import_rejects_legacy_doc_with_safe_message(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("role.doc", b"legacy document", "application/msword")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 400
+    assert "DOCX or PDF" in response.json()["detail"]
+
+
+def test_job_document_import_rejects_corrupted_pdf(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("broken.pdf", b"%PDF-1.4\nnot a real PDF", "application/pdf")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 400
+    assert "Unable to read the PDF" in response.json()["detail"]
+
+
+def test_job_document_import_rejects_encrypted_pdf(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    source, _filename, _content_type = _make_pdf_file("Encrypted job description")
+    reader = PdfReader(io.BytesIO(source))
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    writer.encrypt("test-password")
+    encrypted = io.BytesIO()
+    writer.write(encrypted)
+
+    response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("encrypted.pdf", encrypted.getvalue(), "application/pdf")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 400
+    assert "Encrypted PDF" in response.json()["detail"]
+
+
+def test_job_document_import_handles_oversized_empty_and_scan_only_pdfs(workspace_client):
+    client, factory = workspace_client
+    records = _seed_records(factory)
+    token = _token(client, records["email"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    oversized = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("large.pdf", b"%PDF-1.4\n" + b"x" * (10 * 1024 * 1024 + 1), "application/pdf")},
+        headers=headers,
+    )
+    assert oversized.status_code == 400
+    assert "10 MiB" in oversized.json()["detail"]
+
+    empty = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": ("empty.pdf", b"", "application/pdf")},
+        headers=headers,
+    )
+    assert empty.status_code == 400
+    assert "empty" in empty.json()["detail"].lower()
+
+    scan_only, filename, content_type = _make_pdf_file("")
+    scan_response = client.post(
+        "/jobs/import/document",
+        data={"workspace_id": str(records["workspace_a"])},
+        files={"file": (filename, scan_only, content_type)},
+        headers=headers,
+    )
+    assert scan_response.status_code == 200
+    assert scan_response.json()["parsed_job"] is None
 
 
 def test_resume_upload_empty_file(workspace_client):

@@ -17,9 +17,11 @@ vi.mock('../features/assignments/api', () => ({
 }))
 vi.mock('../features/jobs/api', () => ({ createJob: vi.fn(), updateJob: vi.fn() }))
 vi.mock('../features/candidates/api', () => ({ createCandidate: vi.fn(), updateCandidate: vi.fn(), uploadCandidateResume: vi.fn() }))
+vi.mock('../features/matching/aiApi', () => ({ fetchLifecycleTimeline: vi.fn() }))
 
 import { fetchCandidates, fetchJobs } from '../features/dashboard/api'
 import { fetchMatching } from '../features/matching/api'
+import { fetchLifecycleTimeline } from '../features/matching/aiApi'
 import { assignCandidateToJob, fetchJobCandidates, removeCandidateFromJob } from '../features/assignments/api'
 import { createJob, updateJob } from '../features/jobs/api'
 import { createCandidate } from '../features/candidates/api'
@@ -79,6 +81,13 @@ beforeEach(() => {
   })
   vi.mocked(removeCandidateFromJob).mockResolvedValue(undefined)
   vi.mocked(createCandidate).mockResolvedValue(workspaceCandidate)
+  vi.mocked(fetchLifecycleTimeline).mockResolvedValue({
+    job_id: 'job-1',
+    workspace_id: 'workspace-1',
+    available: false,
+    message: 'Lifecycle history unavailable for this job.',
+    events: [],
+  })
 })
 
 test('job title opens workspace-scoped details and existing matching results', async () => {
@@ -198,6 +207,38 @@ test('removing a job assignment never deletes the candidate profile', async () =
 
   await waitFor(() => expect(removeCandidateFromJob).toHaveBeenCalledWith('workspace-1', 'job-1', 'candidate-1'))
   expect(screen.queryByRole('button', { name: 'Delete candidate' })).not.toBeInTheDocument()
+})
+
+test('a failed removal keeps the candidate assigned and shows the backend error', async () => {
+  vi.mocked(fetchJobs).mockResolvedValue([job])
+  vi.mocked(fetchCandidates).mockResolvedValue([])
+  vi.mocked(fetchJobCandidates).mockResolvedValue([{
+    candidate_id: 'candidate-1',
+    full_name: 'Candidate One',
+    current_title: 'Developer',
+    summary: 'Builds services.',
+    experience_years: 5,
+    location: 'Remote',
+    skills: [],
+    sources: [],
+    stage: 'HIRED',
+  }])
+  vi.mocked(fetchMatching).mockResolvedValue([])
+  vi.mocked(removeCandidateFromJob).mockRejectedValueOnce(
+    new Error('A hired candidate cannot be removed from the job.'),
+  )
+  renderJobs('/jobs/job-1')
+
+  fireEvent.click(await screen.findByRole('button', { name: 'Remove from job' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Remove assignment' }))
+
+  await waitFor(() => expect(removeCandidateFromJob).toHaveBeenCalledWith('workspace-1', 'job-1', 'candidate-1'))
+  // The dialog stays open with the server reason; the assignment is still listed.
+  expect(await screen.findByRole('alertdialog')).toHaveTextContent(
+    'A hired candidate cannot be removed from the job.',
+  )
+  expect(screen.getByRole('link', { name: 'Candidate One' })).toBeInTheDocument()
+  expect(screen.getByText('Stage: HIRED')).toBeInTheDocument()
 })
 
 test('job creation sends entered details and keeps backend errors visible', async () => {
@@ -326,7 +367,11 @@ test('creates and assigns a profile while preserving it if assignment fails', as
   await user.type(screen.getByLabelText(/Professional summary/), 'Experienced engineer.')
   await user.click(screen.getByRole('button', { name: 'Save candidate' }))
 
-  expect(await screen.findByRole('alert')).toHaveTextContent('Candidate profile was created, but assignment failed')
+  const assignmentAlert = await screen.findByText(
+    /Candidate profile was created, but assignment failed/,
+  )
+  expect(assignmentAlert).toBeInTheDocument()
+  expect(assignmentAlert).toHaveTextContent('Assignment API unavailable')
   expect(await screen.findByRole('link', { name: 'View New Candidate' })).toHaveAttribute('href', '/candidates/candidate-1')
   expect(createCandidate).toHaveBeenCalledWith(expect.objectContaining({
     workspace_id: 'workspace-1',
@@ -336,4 +381,5 @@ test('creates and assigns a profile while preserving it if assignment fails', as
     workspace_id: 'workspace-1',
     candidate_id: 'candidate-1',
   })
+  expect(fetchLifecycleTimeline).toHaveBeenCalledWith('workspace-1', 'job-1')
 })

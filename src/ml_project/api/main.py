@@ -6,7 +6,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from ml_project.api.routers.ai_matching import router as ai_matching_router
 from ml_project.api.routers.auth import router as auth_router
+from ml_project.api.routers.dashboard import router as dashboard_router
 from ml_project.api.routers.evaluations import router as evaluations_router
 from ml_project.api.routers.jobs_candidates import router as jobs_candidates_router
 from ml_project.api.routers.matching import router as matching_router
@@ -31,6 +33,8 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type"],
 )
 app.include_router(auth_router)
+app.include_router(ai_matching_router)
+app.include_router(dashboard_router)
 app.include_router(evaluations_router)
 app.include_router(jobs_candidates_router)
 app.include_router(matching_router)

@@ -17,6 +17,7 @@ from ml_project.api.dependencies import (
 )
 from ml_project.api.schemas import ShortlistCreateRequest, ShortlistResponse
 from ml_project.audit import record_audit_event
+from ml_project.job_lifecycle import record_stage_transition
 from ml_project.models import Candidate, Job, JobCandidate, Shortlist, User
 
 router = APIRouter(prefix="/shortlists", tags=["shortlists"])
@@ -103,6 +104,7 @@ def add_to_shortlist(
             JobCandidate.workspace_id == payload.workspace_id,
             JobCandidate.job_id == job.id,
             JobCandidate.candidate_id == candidate.id,
+            JobCandidate.removed_at.is_(None),
         )
     )
     if association is None:
@@ -116,8 +118,18 @@ def add_to_shortlist(
     )
     if shortlist is not None and shortlist.status == "ACTIVE":
         if association.stage != "SHORTLISTED":
+            previous_stage = association.stage
             try:
                 association.stage = "SHORTLISTED"
+                record_stage_transition(
+                    session,
+                    workspace_id=payload.workspace_id,
+                    job_id=job.id,
+                    candidate_id=candidate.id,
+                    from_stage=previous_stage,
+                    to_stage="SHORTLISTED",
+                    actor_id=user.id,
+                )
                 session.commit()
             except SQLAlchemyError:
                 session.rollback()
@@ -142,8 +154,19 @@ def add_to_shortlist(
             shortlist.status = "ACTIVE"
             shortlist.added_by_id = user.id
 
+        previous_stage = association.stage
         association.stage = "SHORTLISTED"
         session.flush()
+        if previous_stage != "SHORTLISTED":
+            record_stage_transition(
+                session,
+                workspace_id=payload.workspace_id,
+                job_id=job.id,
+                candidate_id=candidate.id,
+                from_stage=previous_stage,
+                to_stage="SHORTLISTED",
+                actor_id=user.id,
+            )
         record_audit_event(
             session,
             workspace_id=payload.workspace_id,
@@ -183,7 +206,17 @@ def add_to_shortlist(
 
         if association.stage != "SHORTLISTED":
             try:
+                previous_stage = association.stage
                 association.stage = "SHORTLISTED"
+                record_stage_transition(
+                    session,
+                    workspace_id=payload.workspace_id,
+                    job_id=job.id,
+                    candidate_id=candidate.id,
+                    from_stage=previous_stage,
+                    to_stage="SHORTLISTED",
+                    actor_id=user.id,
+                )
                 session.commit()
             except SQLAlchemyError:
                 session.rollback()
@@ -210,6 +243,7 @@ def list_shortlists(
     statement = _details_statement().where(
         Shortlist.status == "ACTIVE",
         JobCandidate.workspace_id == workspace_id,
+        JobCandidate.removed_at.is_(None),
     )
     if job_id is not None:
         statement = statement.where(JobCandidate.job_id == job_id)

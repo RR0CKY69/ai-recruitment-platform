@@ -123,6 +123,7 @@ def run_matching(
         .where(
             JobCandidate.workspace_id == payload.workspace_id,
             JobCandidate.job_id == job.id,
+            JobCandidate.removed_at.is_(None),
         )
     ).all()
 

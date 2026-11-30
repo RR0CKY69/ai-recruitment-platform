@@ -44,12 +44,18 @@ EXPECTED_TABLES = {
     "search_queries",
     "sourcing_tasks",
     "job_candidates",
+    "job_lifecycle_events",
+    "job_candidate_stage_events",
     "match_results",
     "shortlists",
     "evaluation_labels",
     "evaluation_notes",
     "audit_logs",
     "refresh_sessions",
+}
+IMMUTABLE_EVENT_TABLES = {
+    "job_lifecycle_events",
+    "job_candidate_stage_events",
 }
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -74,9 +80,10 @@ def test_database_initialization_creates_all_tables_and_timestamps():
     inspector = inspect(engine)
     assert set(inspector.get_table_names()) == EXPECTED_TABLES
     for table_name in EXPECTED_TABLES:
-        assert {"created_at", "updated_at"}.issubset(
-            {column["name"] for column in inspector.get_columns(table_name)}
-        )
+        columns = {column["name"] for column in inspector.get_columns(table_name)}
+        assert "created_at" in columns
+        if table_name not in IMMUTABLE_EVENT_TABLES:
+            assert "updated_at" in columns
 
 
 def test_core_relationships_and_json_records_persist():

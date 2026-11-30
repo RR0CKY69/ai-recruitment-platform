@@ -2,10 +2,11 @@ import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { ArrowLeft, PencilLine, Plus, UserPlus } from 'lucide-react'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import { useAuth } from '../features/auth/AuthContext'
 import { fetchCandidates, fetchJobs, type Candidate } from '../features/dashboard/api'
 import { fetchMatching } from '../features/matching/api'
+import { fetchLifecycleTimeline } from '../features/matching/aiApi'
 import { ScoreDisplay, StatusBadge, SkillChips } from '../components/shared/Primitives'
 import { JobEditorDialog } from './JobsPage'
 import CandidateEditorDialog from '../components/candidates/CandidateEditorDialog'
@@ -20,6 +21,7 @@ import {
   removeCandidateFromJob,
 } from '../features/assignments/api'
 import { createCandidate, type CandidateInput } from '../features/candidates/api'
+import CandidateImportDialog from '../components/imports/CandidateImportDialog'
 
 class CandidateAssignmentError extends Error {
   readonly candidate: Candidate
@@ -39,6 +41,7 @@ export default function JobDetailPage() {
   const [assignmentDialog, setAssignmentDialog] = useState(false)
   const [assignmentSearch, setAssignmentSearch] = useState('')
   const [candidateDialog, setCandidateDialog] = useState(false)
+  const [importingCandidates, setImportingCandidates] = useState(false)
   const [removingCandidate, setRemovingCandidate] = useState<{ id: string; name: string } | null>(null)
   const [unassignedCreatedCandidate, setUnassignedCreatedCandidate] = useState<{
     candidate: Candidate
@@ -89,10 +92,13 @@ export default function JobDetailPage() {
         queryClient.invalidateQueries({ queryKey: ['job-candidates', workspaceId, jobId] }),
         queryClient.invalidateQueries({ queryKey: ['jobs', workspaceId] }),
         queryClient.invalidateQueries({ queryKey: ['candidate', workspaceId] }),
+        queryClient.invalidateQueries({ queryKey: ['candidates', workspaceId] }),
+        queryClient.invalidateQueries({ queryKey: ['matching', workspaceId, jobId] }),
+        queryClient.invalidateQueries({ queryKey: ['dashboard-overview', workspaceId] }),
+        queryClient.invalidateQueries({ queryKey: ['shortlists', workspaceId] }),
       ])
       setRemovingCandidate(null)
     },
-    onError: () => setRemovingCandidate(null),
   })
   const createAndAssignMutation = useMutation({
     mutationFn: async (input: CandidateInput) => {
@@ -135,6 +141,11 @@ export default function JobDetailPage() {
     queryFn: () => fetchMatching(workspaceId!, jobId!),
     enabled: !!workspaceId && !!job,
   })
+  const timelineQuery = useQuery({
+    queryKey: ['job-lifecycle-timeline', workspaceId, jobId],
+    queryFn: () => fetchLifecycleTimeline(workspaceId!, jobId!),
+    enabled: !!workspaceId && !!jobId && !!job,
+  })
   const assignedIds = new Set((assignedQuery.data ?? []).map(candidate => candidate.candidate_id))
   const availableCandidates = (candidatesQuery.data ?? []).filter(candidate => {
     const searchText = [
@@ -148,8 +159,7 @@ export default function JobDetailPage() {
   })
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <Link to="/jobs" className="mb-4 inline-flex items-center gap-2 text-sm text-indigo-200 hover:text-white">
@@ -167,6 +177,12 @@ export default function JobDetailPage() {
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <StatusBadge label={job.status.replace('_', ' ')} />
+                  <Link
+                    to={`/matching?job=${encodeURIComponent(jobId ?? '')}`}
+                    className="button-secondary inline-flex items-center gap-2"
+                  >
+                    Open in Matching Center
+                  </Link>
                   <button type="button" className="button-secondary inline-flex items-center gap-2" onClick={() => setEditingJob(true)}>
                     <PencilLine size={15} aria-hidden="true" /> Edit job
                   </button>
@@ -187,6 +203,30 @@ export default function JobDetailPage() {
                 </div>
               </section>
 
+              <section className="panel mt-6 p-4 md:p-5" aria-label="Lifecycle timeline">
+                <h2 className="section-title">Lifecycle history</h2>
+                {timelineQuery.isLoading && <p role="status" className="text-sm text-slate-300">Loading lifecycle history...</p>}
+                {timelineQuery.isError && <p role="alert" className="text-sm text-slate-400">Lifecycle history unavailable for this job.</p>}
+                {!timelineQuery.isLoading && !timelineQuery.isError && !timelineQuery.data?.available && (
+                  <p className="text-sm text-slate-400">Lifecycle history unavailable for this job.</p>
+                )}
+                {!!timelineQuery.data?.events.length && (
+                  <ol className="mt-3 space-y-3 border-l border-slate-700 pl-4">
+                    {timelineQuery.data.events.map((event, index) => (
+                      <li key={`${event.occurred_at}-${event.event_type}-${index}`} className="relative">
+                        <span className="absolute -left-[1.35rem] top-1 h-2 w-2 rounded-full bg-indigo-400" />
+                        <p className="text-sm text-slate-200">
+                          {event.kind === 'stage'
+                            ? `${event.from_stage ?? 'Initial'} → ${event.to_stage} (candidate ${event.candidate_id})`
+                            : event.event_type.replace('_', ' ')}
+                        </p>
+                        <time className="text-xs text-slate-500">{new Date(event.occurred_at).toLocaleString()}</time>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+              </section>
+
               <section className="panel mt-6 p-4 md:p-5" aria-label="Assigned candidates">
                 <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -196,6 +236,9 @@ export default function JobDetailPage() {
                   <div className="flex flex-wrap gap-2">
                     <button type="button" className="button-secondary inline-flex items-center gap-2" onClick={() => setAssignmentDialog(true)}>
                       <Plus size={15} aria-hidden="true" /> Add existing candidate
+                    </button>
+                    <button type="button" className="button-secondary inline-flex items-center gap-2" onClick={() => setImportingCandidates(true)}>
+                      Import candidates
                     </button>
                     <button type="button" className="button-primary inline-flex items-center gap-2" onClick={() => setCandidateDialog(true)}>
                       <UserPlus size={15} aria-hidden="true" /> Create and assign
@@ -346,6 +389,22 @@ export default function JobDetailPage() {
         }}
         onSubmit={input => createAndAssignMutation.mutate(input)}
       />
+      {workspaceId && jobId && (
+        <CandidateImportDialog
+          open={importingCandidates}
+          workspaceId={workspaceId}
+          jobId={jobId}
+          title="Import candidates into this job"
+          onClose={() => setImportingCandidates(false)}
+          onComplete={() => {
+            void Promise.all([
+              queryClient.invalidateQueries({ queryKey: ['job-candidates', workspaceId, jobId] }),
+              queryClient.invalidateQueries({ queryKey: ['jobs', workspaceId] }),
+              queryClient.invalidateQueries({ queryKey: ['candidates', workspaceId] }),
+            ])
+          }}
+        />
+      )}
       <ConfirmationDialog
         open={!!removingCandidate}
         title="Remove candidate from this job?"
@@ -353,12 +412,24 @@ export default function JobDetailPage() {
         confirmLabel="Remove assignment"
         confirmingLabel="Removing..."
         confirming={removeMutation.isPending}
-        onCancel={() => setRemovingCandidate(null)}
+        error={
+          removingCandidate && removeMutation.error
+            ? getApiErrorMessage(
+                removeMutation.error,
+                'Unable to remove the job assignment. Nothing was changed.',
+              )
+            : undefined
+        }
+        onCancel={() => {
+          if (removeMutation.isPending) return
+          setRemovingCandidate(null)
+          removeMutation.reset()
+        }}
         onConfirm={() => {
           if (removingCandidate) removeMutation.mutate(removingCandidate.id)
         }}
       />
-    </div>
+    </ApplicationShell>
   )
 }
 
