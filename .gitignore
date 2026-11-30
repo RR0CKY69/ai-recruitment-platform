@@ -37,3 +37,22 @@ reports/
 # Python test and coverage artifacts
 .coverage
 htmlcov/
+.vercel
+.env*
+
+# Generated snapshots and local backups
+backups/
+
+# Temporary build/inspection artifacts
+.tmp-*
+frontend/build-output.txt
+frontend/lint-output.txt
+frontend/test-output.txt
+frontend/test.txt
+*output.txt
+
+# Production credential / database tooling (never commit)
+*_neon.py
+inspect_*.py
+backup_*.py
+migrate_*.py

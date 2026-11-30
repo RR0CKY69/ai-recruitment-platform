@@ -13,6 +13,7 @@ The platform helps recruiters organize candidate review and compare profiles wit
 - [Technology stack](#technology-stack)
 - [Architecture](#architecture)
 - [Machine learning methodology](#machine-learning-methodology)
+- [AI Matching Center](#ai-matching-center)
 - [Candidate evaluation](#candidate-evaluation)
 - [Recruitment pipeline and shortlists](#recruitment-pipeline-and-shortlists)
 - [Authentication and security](#authentication-and-security)
@@ -249,6 +250,26 @@ The API also stores an experimental combined score using this formula:
 `experience_score` is `1.0` only when the experience signal is `Meets minimum`; otherwise it is `0.0`. `location_score` is `1.0` for an exact match, `0.7` for remote-compatible, and `0.0` for different or unknown locations. The result is clamped to 0–100. TF-IDF remains the ranking basis; this combined score is experimental, is not a calibrated probability, and is not used to make hiring decisions.
 
 Semantic matching is not active. The response and database include a nullable semantic-similarity field, but the current matching implementation returns it as `null`. The standalone RandomForest classifier in `src/ml_project/modeling.py` is a separate tabular-classification example and is not the recruitment matching model.
+
+## AI Matching Center
+
+The Matching page includes a workspace-scoped AI Matching Center for five independent
+capabilities. It reports honest readiness states rather than fabricating unavailable
+predictions:
+
+| Capability | Current state |
+|---|---|
+| Suitability prediction | Experimental Random Forest snapshot; human review required |
+| Candidate ranking | Not trained; readiness and heuristic ordering only |
+| Candidate segmentation | Experimental K-Means descriptive grouping |
+| Semantic resume matching | Unavailable until the optional `sentence-transformers` dependency is installed |
+| Time-to-hire prediction | Blocked until immutable historical opening and fill events exist |
+
+The experimental surface is read-only and workspace-authorized. It never rejects,
+shortlists, hires, or otherwise makes a final recruitment decision. See
+[`docs/ML_ARCHITECTURE.md`](docs/ML_ARCHITECTURE.md),
+[`docs/ML_CAPABILITY_SPECIFICATIONS.md`](docs/ML_CAPABILITY_SPECIFICATIONS.md), and
+[`docs/ML_READINESS_AND_LIMITATIONS.md`](docs/ML_READINESS_AND_LIMITATIONS.md).
 
 ## Candidate evaluation
 

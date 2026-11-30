@@ -4,16 +4,27 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.engine import make_url
 
 from ml_project.config import get_database_url
 from ml_project.models import Base
 
 config = context.config
+
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-url = get_database_url()
-config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+url = make_url(get_database_url())
+
+# Normalize PostgreSQL URLs to the installed psycopg 3 driver.
+if url.drivername in ("postgresql", "postgresql+psycopg2"):
+    url = url.set(drivername="postgresql+psycopg")
+
+config.set_main_option(
+    "sqlalchemy.url",
+    url.render_as_string(hide_password=False).replace("%", "%%"),
+)
+
 target_metadata = Base.metadata
 
 
@@ -25,6 +36,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
     )
+
     with context.begin_transaction():
         context.run_migrations()
 
@@ -35,8 +47,14 @@ def run_migrations_online() -> None:
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
     )
+
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(
+            connection=connection,
+            target_metadata=target_metadata,
+            compare_type=True,
+        )
+
         with context.begin_transaction():
             context.run_migrations()
 
