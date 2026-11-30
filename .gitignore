@@ -56,3 +56,6 @@ frontend/test.txt
 inspect_*.py
 backup_*.py
 migrate_*.py
+
+# Local data migration manifests (never commit)
+.migration/
