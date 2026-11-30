@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, PencilLine } from 'lucide-react'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import { useAuth } from '../features/auth/AuthContext'
 import { fetchCandidate, fetchJobs } from '../features/dashboard/api'
 import { apiClient } from '../services/apiClient'
@@ -74,8 +74,7 @@ export default function CandidateDetailPage() {
   ) ?? false
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <Link to="/candidates" className="mb-4 inline-flex items-center gap-2 text-sm text-indigo-200 hover:text-white">
@@ -173,7 +172,7 @@ export default function CandidateDetailPage() {
                     }} />
                     <button
                       type="button"
-                      className="button-primary disabled:cursor-not-allowed disabled:opacity-70"
+                      className="button-primary"
                       disabled={!jobId || shortlistMutation.isPending || alreadyShortlisted || jobsQuery.data?.length === 0}
                       onClick={() => shortlistMutation.mutate()}
                     >
@@ -201,7 +200,7 @@ export default function CandidateDetailPage() {
         }}
         onSubmit={input => updateMutation.mutate(input)}
       />
-    </div>
+    </ApplicationShell>
   )
 }
 

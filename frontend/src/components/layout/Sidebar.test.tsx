@@ -1,7 +1,10 @@
-import { beforeEach, vi } from 'vitest'
-import { waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { beforeEach, expect, test, vi } from 'vitest'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import Sidebar from './Sidebar'
 
-const { selectWorkspace, signOut } = vi.hoisted(() => ({ selectWorkspace: vi.fn(), signOut: vi.fn() }))
+const { selectWorkspace } = vi.hoisted(() => ({ selectWorkspace: vi.fn() }))
+
 vi.mock('../../features/auth/AuthContext', () => ({
   useAuth: () => ({
     selectedWorkspace: { workspace_id: 'ws-1', name: 'Workspace One', role: 'RECRUITER' },
@@ -10,65 +13,56 @@ vi.mock('../../features/auth/AuthContext', () => ({
       { workspace_id: 'ws-2', name: 'Workspace Two', role: 'ADMIN' },
     ],
     selectWorkspace,
-    signOut,
   }),
 }))
 
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
-import Sidebar from './Sidebar'
-
-beforeEach(() => {
-  selectWorkspace.mockReset()
-  signOut.mockReset()
-})
+beforeEach(() => vi.clearAllMocks())
 
 function renderSidebar() {
   return render(<MemoryRouter><Sidebar /></MemoryRouter>)
 }
 
-test('Keeps workspace switching available in expanded and collapsed navigation', async () => {
-  const user = userEvent.setup()
+test('renders the persistent navigation without a collapse control', () => {
   const { container } = renderSidebar()
   const sidebar = container.querySelector('aside')
-  expect(sidebar?.className).toContain('w-16 sm:w-56 md:w-72')
-
-  const workspaceSelect = screen.getByRole('combobox', { name: 'Workspace' })
-  await user.click(workspaceSelect)
-  await user.click(screen.getByRole('option', { name: 'Workspace Two' }))
-  expect(selectWorkspace).toHaveBeenCalledWith({ workspace_id: 'ws-2', name: 'Workspace Two', role: 'ADMIN' })
-
-  fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
-  expect(sidebar?.className).toContain('w-16')
-  expect(screen.getByRole('combobox', { name: 'Workspace' })).toBeTruthy()
-  expect(screen.getByRole('combobox', { name: 'Workspace' })).toHaveClass('select-trigger-compact')
+  expect(sidebar).toHaveClass('app-sidebar')
+  expect(screen.queryByRole('button', { name: 'Collapse sidebar' })).not.toBeInTheDocument()
   expect(screen.getByRole('link', { name: 'Dashboard' }).getAttribute('title')).toBe('Dashboard')
-
-  fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }))
-  expect(screen.getByRole('button', { name: 'Collapse sidebar' })).toBeTruthy()
 })
 
-test('Keeps navigation links accessible when labels are visually collapsed', () => {
+test('keeps navigation links accessible and groups them by workflow', () => {
   const { container } = renderSidebar()
-  fireEvent.click(screen.getByRole('button', { name: 'Collapse sidebar' }))
-
-  expect(screen.getByRole('link', { name: 'Matching' })).toHaveAttribute('href', '/matching')
+  expect(screen.getByRole('link', { name: 'AI Matching' })).toHaveAttribute('href', '/matching')
   expect(screen.getByRole('link', { name: 'Shortlisted' })).toHaveAttribute('href', '/shortlisted')
   expect(screen.getByRole('link', { name: 'Pipeline' })).toHaveAttribute('href', '/pipeline')
   expect(screen.getByRole('link', { name: 'Workspace & Team' })).toHaveAttribute('href', '/workspace-team')
-  expect(screen.getByRole('heading', { name: 'Recruitment' })).toBeInTheDocument()
-  const collapsedLink = screen.getByRole('link', { name: 'Matching' })
-  expect(collapsedLink).toHaveAttribute('title', 'Matching')
-  expect(collapsedLink).toHaveClass('h-10', 'w-10', 'shrink-0')
-  expect(container.querySelector('aside')).toHaveClass('overflow-x-hidden')
-  expect(container.querySelector('nav')).toHaveClass('overflow-x-hidden', 'min-h-0')
-  expect(collapsedLink.querySelector('svg')).toHaveAttribute('width', '21')
-  expect(collapsedLink.querySelector('svg')).toHaveAttribute('height', '21')
-  expect(container.querySelector('nav')).toHaveClass('overflow-y-auto')
+  expect(screen.queryByRole('link', { name: 'Settings' })).not.toBeInTheDocument()
+  expect(screen.getByText('Recruitment')).toBeInTheDocument()
+  const collapsedLink = screen.getByRole('link', { name: 'AI Matching' })
+  expect(collapsedLink).toHaveAttribute('title', 'AI Matching')
+  expect(container.querySelector('aside')).toHaveClass('app-sidebar')
+  expect(container.querySelector('nav')).toHaveClass('app-sidebar-nav')
+})
 
-  fireEvent.click(screen.getByRole('button', { name: 'Expand sidebar' }))
-  expect(screen.getByRole('link', { name: 'Matching' }).querySelector('svg')).toHaveAttribute('width', '17')
+test('keeps workspace switching in the sidebar', async () => {
+  renderSidebar()
+  expect(screen.getByRole('combobox', { name: 'Workspace' })).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workspace' }))
+  const option = await screen.findByRole('option', { name: 'Workspace Two' })
+  expect(option).toBeInTheDocument()
+  fireEvent.click(option)
+  expect(selectWorkspace).toHaveBeenCalledWith({ workspace_id: 'ws-2', name: 'Workspace Two', role: 'ADMIN' })
+})
+
+test('opens and closes the mobile drawer through the shared shell event', async () => {
+  const { container } = renderSidebar()
+  const sidebar = container.querySelector('aside')
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('shell:toggle-sidebar'))
+  })
+  expect(sidebar).toHaveClass('sidebar-mobile-open')
+  fireEvent.click(screen.getByRole('button', { name: 'Close navigation' }))
+  expect(sidebar).not.toHaveClass('sidebar-mobile-open')
 })
 
 test('marks record-detail routes active on their parent navigation item', () => {
@@ -84,35 +78,7 @@ test('marks record-detail routes active on their parent navigation item', () => 
   expect(screen.queryByRole('link', { name: 'Job Detail' })).not.toBeInTheDocument()
 })
 
-test('Confirms sign out, calls the existing auth action, and navigates to login', async () => {
-  signOut.mockResolvedValue(undefined)
-  function CurrentPath() {
-    return <span>{useLocation().pathname}</span>
-  }
-
-  render(
-    <MemoryRouter initialEntries={['/dashboard']}>
-      <Routes>
-        <Route path="/dashboard" element={<Sidebar />} />
-        <Route path="/login" element={<CurrentPath />} />
-      </Routes>
-    </MemoryRouter>,
-  )
-
-  fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }))
-  expect(screen.getByRole('alertdialog')).toBeInTheDocument()
-  expect(signOut).not.toHaveBeenCalled()
-
-  fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Sign Out' }))
-
-  await waitFor(() => expect(signOut).toHaveBeenCalledOnce())
-  expect(await screen.findByText('/login')).toBeInTheDocument()
-})
-
-test('Cancel closes sign-out confirmation without logging out', () => {
+test('keeps account actions out of the sidebar', () => {
   renderSidebar()
-  fireEvent.click(screen.getByRole('button', { name: 'Sign Out' }))
-  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-  expect(signOut).not.toHaveBeenCalled()
+  expect(screen.queryByRole('button', { name: 'Sign Out' })).not.toBeInTheDocument()
 })

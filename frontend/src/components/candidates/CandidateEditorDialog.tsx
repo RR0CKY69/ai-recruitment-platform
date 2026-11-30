@@ -178,7 +178,7 @@ export default function CandidateEditorDialog({
                 </label>
                 <button
                   type="button"
-                  className="button-ghost mt-6 px-3 py-2 text-xs"
+                  className="button-ghost mt-6"
                   onClick={() => setDraft(current => ({
                     ...current,
                     sources: current.sources.filter((_item, sourceIndex) => sourceIndex !== index),
@@ -191,7 +191,7 @@ export default function CandidateEditorDialog({
           ))}
           <button
             type="button"
-            className="button-ghost justify-self-start text-xs sm:col-span-2"
+            className="button-ghost justify-self-start sm:col-span-2"
             onClick={() => setDraft(current => ({
               ...current,
               sources: [...current.sources, {

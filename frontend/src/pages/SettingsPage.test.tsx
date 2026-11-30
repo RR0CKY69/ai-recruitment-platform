@@ -56,8 +56,8 @@ beforeEach(() => {
 test('shows only current account and selected workspace data without unsupported edit controls', () => {
   renderSettings()
 
-  expect(screen.getByText('Recruiter One')).toBeInTheDocument()
-  expect(screen.getAllByText('recruiter@example.test')).toHaveLength(2)
+  expect(screen.getAllByText('Recruiter One')).toHaveLength(2)
+  expect(screen.getAllByText('recruiter@example.test')).toHaveLength(3)
   expect(screen.getByText('Recruiting')).toBeInTheDocument()
   expect(screen.getByText('RECRUITER')).toBeInTheDocument()
   expect(screen.getByText(/Profile changes are unavailable/)).toBeInTheDocument()

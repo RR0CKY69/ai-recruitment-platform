@@ -28,8 +28,8 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="app-shell flex min-h-screen items-center justify-center p-4 sm:p-8">
-      <div className="panel grid w-full max-w-5xl overflow-hidden lg:grid-cols-[1.1fr_0.9fr]">
+    <div className="auth-shell app-shell flex min-h-screen items-center justify-center p-4 sm:p-8">
+      <div className="auth-panel panel grid w-full max-w-5xl overflow-hidden lg:grid-cols-[1.1fr_0.9fr]">
         <div className="relative flex flex-col justify-between overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(99,102,241,0.25),_transparent_32%),linear-gradient(135deg,#0f172a,#111827_42%,#0b0f19)] p-8 lg:p-10">
           <div className="absolute inset-0 opacity-30" aria-hidden="true">
             <div className="absolute left-10 top-12 h-40 w-40 rounded-full bg-indigo-500/25 blur-3xl" />
@@ -37,7 +37,7 @@ export default function LoginPage() {
           </div>
 
           <div className="relative z-10">
-            <Brand size="large" className="relative z-10 mb-8" />
+            <Brand size="large" className="relative z-10 mb-6" />
 
             <div className="space-y-4">
               <p className="text-xs font-semibold uppercase tracking-[0.28em] text-slate-300">Talent intelligence</p>
@@ -50,7 +50,7 @@ export default function LoginPage() {
             </div>
           </div>
 
-          <div className="relative z-10 mt-10 grid gap-3 sm:grid-cols-3">
+          <div className="relative z-10 mt-8 grid gap-3 sm:grid-cols-3">
             {[
               ['Role relevance', 'Compare profiles against job requirements'],
               ['Clear signals', 'Review skills and compatibility evidence'],
@@ -65,7 +65,7 @@ export default function LoginPage() {
         </div>
 
         <div className="flex items-center justify-center bg-slate-950/70 p-6 lg:p-10">
-          <form onSubmit={submit} className="w-full max-w-md space-y-5">
+          <form onSubmit={submit} className="auth-form w-full max-w-md space-y-5">
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.28em] text-slate-400">Welcome back</p>
               <h2 className="mt-3 text-3xl font-semibold text-white">Sign in</h2>
@@ -101,7 +101,7 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => setShow(s => !s)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md border border-slate-700 bg-slate-900/80 p-1.5 text-slate-300 hover:border-slate-500 hover:text-white"
+                  className="button-icon absolute right-3 top-1/2 -translate-y-1/2"
                   aria-label={show ? 'Hide password' : 'Show password'}
                 >
                   {show ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -110,12 +110,12 @@ export default function LoginPage() {
             </div>
 
             {(localError || error) && (
-              <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-200">
+              <p role="alert" className="form-field-error">
                 {localError || error}
-              </div>
+              </p>
             )}
 
-            <button type="submit" disabled={loading} className="button-primary flex w-full items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-70">
+            <button type="submit" disabled={loading} className="button-primary flex w-full items-center justify-center gap-2">
               {loading ? 'Signing in...' : 'Sign in'}
               <ArrowRight size={18} />
             </button>

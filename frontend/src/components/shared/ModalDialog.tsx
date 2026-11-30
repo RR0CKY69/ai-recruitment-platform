@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
 import { X } from 'lucide-react'
 
 interface ModalDialogProps {
@@ -64,8 +65,8 @@ export default function ModalDialog({
 
   if (!open) return null
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm">
+  return createPortal(
+    <div className="modal-viewport fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
       <div
         ref={dialogRef}
         role={role}
@@ -73,9 +74,8 @@ export default function ModalDialog({
         aria-labelledby={titleId}
         aria-describedby={description ? descriptionId : undefined}
         onKeyDown={handleKeyDown}
-        className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
       >
-        <section className="panel max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto p-5 shadow-2xl shadow-black/40 md:p-6">
+        <section className="modal-surface panel max-h-[calc(100vh-2rem)] w-full max-w-lg overflow-y-auto p-5 md:p-6">
           <div className="flex items-start justify-between gap-4">
             <div>
               <h2 id={titleId} className="text-lg font-semibold text-slate-100">{title}</h2>
@@ -87,7 +87,7 @@ export default function ModalDialog({
                 type="button"
                 aria-label="Close dialog"
                 onClick={onClose}
-                className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-800 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
+                className="button-icon"
               >
                 <X size={17} aria-hidden="true" />
               </button>
@@ -96,6 +96,7 @@ export default function ModalDialog({
           <div className="mt-5">{children}</div>
         </section>
       </div>
-    </div>
+    </div>,
+    document.body,
   )
 }

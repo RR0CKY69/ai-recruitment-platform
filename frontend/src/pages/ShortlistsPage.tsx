@@ -6,7 +6,7 @@ import { Link } from 'react-router-dom'
 import { apiClient } from '../services/apiClient'
 import { fetchJobs } from '../features/dashboard/api'
 import { fetchJobCandidates } from '../features/assignments/api'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import StyledSelect from '../components/shared/StyledSelect'
 
 interface Shortlist {
@@ -145,8 +145,7 @@ function WorkspaceShortlists({ wsId }: { wsId: string | undefined }) {
   )
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
 
       <main className="flex-1 p-4 md:p-6">
         <div className="page-shell">
@@ -283,7 +282,7 @@ function WorkspaceShortlists({ wsId }: { wsId: string | undefined }) {
                   candsQ.isError ||
                   add.isPending
                 }
-                className="button-primary disabled:cursor-not-allowed disabled:opacity-70"
+                className="button-primary"
               >
                 {add.isPending ? 'Adding...' : 'Add'}
               </button>
@@ -363,7 +362,7 @@ function WorkspaceShortlists({ wsId }: { wsId: string | undefined }) {
                             </span>
 
                             <button
-                              className="button-ghost text-red-300"
+                              className="button-danger"
                               disabled={remove.isPending}
                               onClick={() => {
                                 if (wsId) {
@@ -406,12 +405,12 @@ function WorkspaceShortlists({ wsId }: { wsId: string | undefined }) {
           )}
 
           {removeError && (
-            <p role="alert" className="mt-3 text-sm text-red-300">
+            <p role="alert" className="form-field-error">
               {removeError}
             </p>
           )}
         </div>
       </main>
-    </div>
+    </ApplicationShell>
   )
 }

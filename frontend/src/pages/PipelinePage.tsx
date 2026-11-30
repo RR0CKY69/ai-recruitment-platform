@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowRightLeft, LoaderCircle } from 'lucide-react'
-import Sidebar from '../components/layout/Sidebar'
+import { ArrowRightLeft } from 'lucide-react'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import StyledSelect from '../components/shared/StyledSelect'
 import {
   EmptyState,
@@ -153,8 +153,7 @@ export default function PipelinePage() {
   const hasAnyAssignedCandidates = (jobCandidatesQuery.data ?? []).length > 0
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <PageHeader
@@ -291,7 +290,7 @@ export default function PipelinePage() {
                                       </span>
                                     )}
                                     {savingCandidateIds.has(candidate.candidate_id) && (
-                                      <LoaderCircle size={14} className="animate-spin text-slate-400" aria-hidden="true" />
+                                      <LoadingState label="Updating stage..." />
                                     )}
                                   </div>
 
@@ -312,14 +311,14 @@ export default function PipelinePage() {
 
                                   {matchedSkills.length > 0 && (
                                     <div className="mt-3">
-                                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-[0.15em] text-slate-400">Matched skills</p>
+                                      <p className="mb-1 form-field-label">Matched skills</p>
                                       <SkillChips skills={matchedSkills} label="Matched skills" />
                                     </div>
                                   )}
 
                                   {missingSkills.length > 0 && (
                                     <div className="mt-3">
-                                      <p className="mb-1 text-[10px] font-semibold uppercase tracking-[0.15em] text-slate-400">Missing skills</p>
+                                      <p className="mb-1 form-field-label">Missing skills</p>
                                       <SkillChips skills={missingSkills} label="Missing skills" />
                                     </div>
                                   )}
@@ -337,6 +336,6 @@ export default function PipelinePage() {
           )}
         </div>
       </main>
-    </div>
+    </ApplicationShell>
   )
 }

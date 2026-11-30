@@ -115,7 +115,7 @@ export default function ResumeUploadDialog({
               <p className="break-all text-sm font-medium text-slate-100">{file.name}</p>
               <p className="mt-1 text-xs text-slate-400">{(file.size / (1024 * 1024)).toFixed(2)} MB · {uploading ? 'Uploading...' : uploaded ? 'Uploaded' : 'Ready to upload'}</p>
             </div>
-            <button type="button" className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white" aria-label="Remove selected resume" disabled={uploading} onClick={() => chooseFile(undefined)}>
+            <button type="button" className="button-icon" aria-label="Remove selected resume" disabled={uploading} onClick={() => chooseFile(undefined)}>
               <X size={16} aria-hidden="true" />
             </button>
           </div>

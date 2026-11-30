@@ -2,11 +2,11 @@ import { useState } from 'react'
 import axios from 'axios'
 import { useAuth } from '../features/auth/AuthContext'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import type { Evaluation } from '../features/dashboard/api'
+import type { Evaluation, ReadinessSummary } from '../features/dashboard/api'
 import { fetchJobs } from '../features/dashboard/api'
 import { fetchJobCandidates } from '../features/assignments/api'
 import { apiClient } from '../services/apiClient'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import StyledSelect from '../components/shared/StyledSelect'
 import ModalDialog from '../components/shared/ModalDialog'
 import {
@@ -22,11 +22,23 @@ export default function EvaluationsPage() {
   const qc = useQueryClient()
 
   const [jobId, setJobId] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'all' | 'pending' | 'reviewed'>('all')
   const [editing, setEditing] = useState<Evaluation | null>(null)
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null)
-  const [label, setLabel] = useState<number>(1)
+  const [label, setLabel] = useState<number | null>(null)
   const [note, setNote] = useState('')
   const [msg, setMsg] = useState<string | null>(null)
+
+  const readinessQuery = useQuery({
+    queryKey: ['evaluations-readiness', wsId],
+    queryFn: async () =>
+      (
+        await apiClient.get<ReadinessSummary>('/evaluations/readiness', {
+          params: { workspace_id: wsId },
+        })
+      ).data,
+    enabled: !!wsId,
+  })
 
   const jobsQuery = useQuery({
     queryKey: ['jobs', wsId],
@@ -57,6 +69,7 @@ export default function EvaluationsPage() {
   const upsert = useMutation({
     mutationFn: async () => {
       if (!editing) throw new Error('No evaluation selected.')
+      if (label === null) throw new Error('Choose a relevance label before saving.')
 
       const feedback = note.trim()
 
@@ -92,11 +105,28 @@ export default function EvaluationsPage() {
     (assignmentsQuery.data ?? []).map(candidate => candidate.candidate_id),
   )
 
-  const items = (evaluationsQuery.data ?? []).filter(
-    evaluation =>
-      evaluation.job_id === selectedJobId &&
-      assignedCandidateIds.has(evaluation.candidate_id),
-  )
+  const items = (evaluationsQuery.data ?? [])
+    .filter(
+      evaluation =>
+        evaluation.job_id === selectedJobId &&
+        assignedCandidateIds.has(evaluation.candidate_id),
+    )
+    .filter(evaluation => {
+      if (statusFilter === 'pending') return evaluation.review_status === 'needs_human_review'
+      if (statusFilter === 'reviewed') return evaluation.review_status === 'reviewed'
+      return true
+    })
+
+  const selectedJob = jobs.find(job => job.job_id === selectedJobId)
+  const jobAssignments = assignmentsQuery.data ?? []
+  const reviewedCount = jobAssignments.filter(assignment => {
+    const evaluation = (evaluationsQuery.data ?? []).find(
+      e => e.job_id === selectedJobId && e.candidate_id === assignment.candidate_id,
+    )
+    return evaluation?.review_status === 'reviewed'
+  }).length
+  const completionPercent =
+    jobAssignments.length > 0 ? Math.round((reviewedCount / jobAssignments.length) * 100) : 0
 
   const isLoading =
     jobsQuery.isLoading ||
@@ -109,8 +139,7 @@ export default function EvaluationsPage() {
     (!!selectedJobId && assignmentsQuery.isError)
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
 
       <main className="flex-1 p-4 md:p-6">
         <div className="page-shell">
@@ -147,6 +176,67 @@ export default function EvaluationsPage() {
 
           {isLoading && <LoadingState label="Loading evaluations..." />}
 
+          {readinessQuery.data && (
+            <div className="panel mb-6 p-4" data-testid="readiness-summary">
+              <h2 className="mb-2 text-sm font-semibold text-slate-200">
+                Label collection readiness
+              </h2>
+              <div className="grid grid-cols-2 gap-3 text-sm text-slate-300 md:grid-cols-4">
+                <span>Total pairs: {readinessQuery.data.total_pairs}</span>
+                <span>Reviewed: {readinessQuery.data.reviewed_pairs}</span>
+                <span>Pending: {readinessQuery.data.pending_pairs}</span>
+                <span>
+                  Completion: {Math.round(readinessQuery.data.completion_percent)}%
+                </span>
+                <span>
+                  Labels 0/1/2:{' '}
+                  {readinessQuery.data.label_distribution
+                    .map(entry => `${entry.label}:${entry.count}`)
+                    .join(' / ')}
+                </span>
+                <span>
+                  Jobs complete:{' '}
+                  {readinessQuery.data.jobs_complete}/{readinessQuery.data.jobs_total}
+                </span>
+                <span>Unmapped records: {readinessQuery.data.unmapped_records.length}</span>
+                <span>Conflicts: {readinessQuery.data.conflicts.length}</span>
+              </div>
+              {readinessQuery.data.jobs_incomplete.length > 0 && (
+                <p className="mt-2 text-xs text-amber-300">
+                  Incomplete jobs:{' '}
+                  {readinessQuery.data.jobs_incomplete
+                    .map(job => `${job.legacy_job_id ?? job.job_title} (${job.pending_pairs} pending)`)
+                    .join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
+          {selectedJobId && !isLoading && (
+            <div className="mb-4 flex flex-wrap items-center gap-3">
+              <div className="flex gap-2" role="group" aria-label="Filter evaluations">
+                {(['all', 'pending', 'reviewed'] as const).map(filter => (
+                  <button
+                    key={filter}
+                    type="button"
+                    className={statusFilter === filter ? 'button-primary' : 'button-secondary'}
+                    aria-pressed={statusFilter === filter}
+                    onClick={() => {
+                      setStatusFilter(filter)
+                      setMsg(null)
+                    }}
+                  >
+                    {filter === 'all' ? 'All' : filter === 'pending' ? 'Pending' : 'Completed'}
+                  </button>
+                ))}
+              </div>
+              <span className="text-sm text-slate-300" data-testid="review-progress">
+                {reviewedCount}/{jobAssignments.length} reviewed ({completionPercent}%)
+                {selectedJob?.title ? ` — ${selectedJob.title}` : ''}
+              </span>
+            </div>
+          )}
+
           {isError && <ErrorState title="Failed to load evaluations." />}
 
           {!jobsQuery.isLoading && !jobsQuery.isError && jobs.length === 0 && (
@@ -165,8 +255,18 @@ export default function EvaluationsPage() {
                 />
               ) : items.length === 0 ? (
                 <EmptyState
-                  title="No evaluation pairs"
-                  description="Evaluation items for candidates assigned to this job will appear here when they are ready for review."
+                  title={
+                    statusFilter === 'all'
+                      ? 'No evaluation pairs'
+                      : statusFilter === 'pending'
+                        ? 'No pending evaluations'
+                        : 'No completed evaluations'
+                  }
+                  description={
+                    statusFilter === 'all'
+                      ? 'Evaluation items for candidates assigned to this job will appear here when they are ready for review.'
+                      : 'Try the All tab to see every evaluation pair for this job.'
+                  }
                 />
               ) : (
                 <div className="panel overflow-hidden">
@@ -215,7 +315,7 @@ export default function EvaluationsPage() {
 
                                   setEditing(e)
                                   setEditingNoteId(ownNote?.note_id ?? null)
-                                  setLabel(e.relevance_label ?? 1)
+                                  setLabel(e.relevance_label ?? null)
                                   setNote(ownNote?.note ?? '')
                                   setMsg(null)
                                 }}
@@ -243,14 +343,21 @@ export default function EvaluationsPage() {
             <div className="space-y-3">
               <StyledSelect
                 aria-label="Relevance label"
-                value={String(label)}
+                value={label === null ? '' : String(label)}
                 options={[
                   { value: '0', label: '0 - Not relevant' },
-                  { value: '1', label: '1 - Partial' },
-                  { value: '2', label: '2 - Relevant' },
+                  { value: '1', label: '1 - Partially relevant' },
+                  { value: '2', label: '2 - Fully relevant' },
                 ]}
+                placeholder="Choose a relevance label"
                 onValueChange={value => setLabel(Number(value))}
               />
+
+              <p className="text-xs leading-5 text-slate-400">
+                0 — Not relevant: the profile does not fit this job.{' '}
+                1 — Partially relevant: some overlap, but key requirements are missing.{' '}
+                2 — Fully relevant: meets the core requirements of this job.
+              </p>
 
               <textarea
                 aria-label="Feedback"
@@ -260,7 +367,7 @@ export default function EvaluationsPage() {
                 placeholder="Note"
               />
 
-              <div className="flex justify-end gap-3">
+              <div className="form-actions">
                 <button
                   type="button"
                   onClick={() => setEditing(null)}
@@ -273,7 +380,7 @@ export default function EvaluationsPage() {
                   type="button"
                   disabled={upsert.isPending}
                   onClick={() => upsert.mutate()}
-                  className="button-primary disabled:cursor-not-allowed disabled:opacity-70"
+                  className="button-primary"
                 >
                   {upsert.isPending ? 'Saving...' : 'Save'}
                 </button>
@@ -282,6 +389,6 @@ export default function EvaluationsPage() {
           </ModalDialog>
         </div>
       </main>
-    </div>
+    </ApplicationShell>
   )
 }

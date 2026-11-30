@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useEffect, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus } from 'lucide-react'
 import { useAuth } from '../features/auth/AuthContext'
@@ -7,15 +7,18 @@ import { fetchCandidates } from '../features/dashboard/api'
 import { createCandidate, type CandidateInput } from '../features/candidates/api'
 import CandidateEditorDialog from '../components/candidates/CandidateEditorDialog'
 import ResumeUploadDialog from '../components/candidates/ResumeUploadDialog'
+import CandidateImportDialog from '../components/imports/CandidateImportDialog'
 import type { ResumeCandidateDraft } from '../features/candidates/api'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import SearchField from '../components/shared/SearchField'
 import StyledSelect from '../components/shared/StyledSelect'
-import { EmptyState, SkillChips } from '../components/shared/Primitives'
+import { EmptyState, ErrorState, LoadingState, SkillChips } from '../components/shared/Primitives'
 import { getApiErrorMessage } from '../lib/apiErrors'
+import { fetchSegmentation, type SegmentationResult } from '../features/matching/aiApi'
 
 export default function CandidatesPage() {
   const { selectedWorkspace } = useAuth()
+  const [searchParams] = useSearchParams()
   const workspaceId = selectedWorkspace?.workspace_id
   const queryClient = useQueryClient()
   const candidatesQuery = useQuery({
@@ -23,12 +26,20 @@ export default function CandidatesPage() {
     queryFn: () => fetchCandidates(workspaceId!),
     enabled: !!workspaceId,
   })
-  const [query, setQuery] = useState('')
+  const segmentationQuery = useQuery<SegmentationResult>({
+    queryKey: ['candidate-segmentation', workspaceId],
+    queryFn: () => fetchSegmentation(workspaceId!),
+    enabled: !!workspaceId,
+  })
+  const [query, setQuery] = useState(() => searchParams.get('search') ?? '')
   const [skillFilter, setSkillFilter] = useState('ALL')
   const [experienceFilter, setExperienceFilter] = useState('ALL')
+  const [segmentFilter, setSegmentFilter] = useState('ALL')
   const [creating, setCreating] = useState(false)
   const [uploadingResume, setUploadingResume] = useState(false)
+  const [importingCandidates, setImportingCandidates] = useState(false)
   const [resumeDraft, setResumeDraft] = useState<ResumeCandidateDraft | null>(null)
+  useEffect(() => setSegmentFilter('ALL'), [workspaceId])
   const createMutation = useMutation({
     mutationFn: (input: CandidateInput) =>
       createCandidate({ ...input, workspace_id: workspaceId! }),
@@ -43,6 +54,13 @@ export default function CandidatesPage() {
   const skills = [...new Set(candidates.flatMap(candidate => candidate.skills.map(skill => skill.name)))]
     .sort((left, right) => left.localeCompare(right))
   const normalizedQuery = query.trim().toLocaleLowerCase()
+  const assignments = segmentationQuery.data?.assignments ?? []
+  const segmentByCandidate = new Map(assignments.map(assignment => [assignment.candidate_id, assignment.segment]))
+  const segmentOptions = (segmentationQuery.data?.segments ?? []).map(segment => ({
+    value: String(segment.segment),
+    label: `Segment ${segment.segment + 1} (${segment.size})`,
+  }))
+  const segmentFilterDisabled = candidates.length < 12 || segmentationQuery.isError || segmentOptions.length === 0
   const visibleCandidates = candidates.filter(candidate => {
     const searchable = [
       candidate.full_name,
@@ -58,11 +76,11 @@ export default function CandidatesPage() {
         || (experienceFilter === '0-2' && candidate.experience_years != null && candidate.experience_years <= 2)
         || (experienceFilter === '3-5' && candidate.experience_years != null && candidate.experience_years >= 3 && candidate.experience_years <= 5)
         || (experienceFilter === '6+' && candidate.experience_years != null && candidate.experience_years >= 6))
+      && (segmentFilter === 'ALL' || segmentByCandidate.get(candidate.candidate_id) === Number(segmentFilter))
   })
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <div className="page-header">
@@ -72,6 +90,7 @@ export default function CandidatesPage() {
               <p className="mt-2 text-sm text-slate-400">Workspace profiles can be reused across multiple jobs.</p>
             </div>
             <div className="flex w-full flex-wrap gap-2 sm:w-auto">
+              <button type="button" className="button-secondary" onClick={() => setImportingCandidates(true)}>Import candidates</button>
               <button type="button" className="button-secondary" onClick={() => setUploadingResume(true)}>Upload resume</button>
               <button type="button" className="button-primary inline-flex items-center justify-center gap-2" onClick={() => { setResumeDraft(null); setCreating(true) }}>
                 <Plus size={17} aria-hidden="true" /> Add candidate
@@ -79,7 +98,7 @@ export default function CandidatesPage() {
             </div>
           </div>
 
-          <div className="mb-5 grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem_12rem]">
+          <div className="mb-5 grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem_12rem_12rem]">
             <SearchField label="Search candidates" placeholder="Search name, email, title, location or skills" value={query} onChange={setQuery} />
             <StyledSelect
               aria-label="Filter candidates by skill"
@@ -102,15 +121,35 @@ export default function CandidatesPage() {
               ]}
               onValueChange={setExperienceFilter}
             />
+            <StyledSelect
+              aria-label="Filter candidates by segment"
+              value={segmentFilter}
+              disabled={segmentationQuery.isLoading || segmentFilterDisabled}
+              options={[
+                { value: 'ALL', label: segmentationQuery.isLoading ? 'Loading segments…' : 'All segments' },
+                ...segmentOptions,
+              ]}
+              onValueChange={setSegmentFilter}
+            />
           </div>
+          <p className="mb-4 text-xs text-slate-500">
+            Descriptive grouping — not a suitability or hiring score.
+            {candidates.length < 12 && ' Segment filtering requires at least 12 workspace candidates.'}
+            {candidates.length >= 12 && segmentationQuery.isError && ' Segment data is unavailable for this workspace.'}
+          </p>
+          {segmentationQuery.isError && (
+            <p className="mb-4 text-xs text-slate-400">
+              Segments are unavailable for this workspace. {getApiErrorMessage(segmentationQuery.error, 'At least 12 candidates are required.')}
+            </p>
+          )}
 
-          {!workspaceId && <p className="text-sm text-slate-300">Select a workspace to view candidates.</p>}
-          {candidatesQuery.isLoading && <p role="status" className="text-sm text-slate-300">Loading workspace candidates...</p>}
-          {candidatesQuery.isError && <p role="alert" className="text-sm text-red-300">{getApiErrorMessage(candidatesQuery.error, 'Failed to load workspace candidates.')}</p>}
+          {!workspaceId && <EmptyState title="Select a workspace" description="Choose a workspace from the sidebar to view its candidates." />}
+          {candidatesQuery.isLoading && <LoadingState label="Loading workspace candidates..." />}
+          {candidatesQuery.isError && <ErrorState title="Unable to load candidates" description={getApiErrorMessage(candidatesQuery.error, 'Failed to load workspace candidates.')} />}
           {workspaceId && !candidatesQuery.isLoading && !candidatesQuery.isError && visibleCandidates.length === 0 && (
             <EmptyState
-              title={(query || skillFilter !== 'ALL' || experienceFilter !== 'ALL') ? 'No matching candidates' : 'No candidates in this workspace'}
-              description={(query || skillFilter !== 'ALL' || experienceFilter !== 'ALL') ? 'Try another search or profile filter.' : 'Add a candidate profile to build your workspace talent pool.'}
+              title={(query || skillFilter !== 'ALL' || experienceFilter !== 'ALL' || segmentFilter !== 'ALL') ? 'No matching candidates' : 'No candidates in this workspace'}
+              description={(query || skillFilter !== 'ALL' || experienceFilter !== 'ALL' || segmentFilter !== 'ALL') ? 'Try another search or profile filter.' : 'Add a candidate profile to build your workspace talent pool.'}
             />
           )}
           {workspaceId && !candidatesQuery.isLoading && !candidatesQuery.isError && visibleCandidates.length > 0 && (
@@ -168,6 +207,14 @@ export default function CandidatesPage() {
           }}
         />
       )}
-    </div>
+      {workspaceId && (
+        <CandidateImportDialog
+          open={importingCandidates}
+          workspaceId={workspaceId}
+          onClose={() => setImportingCandidates(false)}
+          onComplete={() => void queryClient.invalidateQueries({ queryKey: ['candidates', workspaceId] })}
+        />
+      )}
+    </ApplicationShell>
   )
 }

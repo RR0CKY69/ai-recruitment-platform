@@ -3,7 +3,7 @@ import { LogOut } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../features/auth/AuthContext'
 import { readCompactTablesPreference, saveCompactTablesPreference } from '../features/settings/preferences'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import ConfirmationDialog from '../components/shared/ConfirmationDialog'
 
 export default function SettingsPage() {
@@ -52,8 +52,7 @@ export default function SettingsPage() {
   }
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <div className="page-header">
@@ -144,7 +143,7 @@ export default function SettingsPage() {
         onCancel={() => setConfirmSignOut(false)}
         onConfirm={() => void handleSignOut()}
       />
-    </div>
+    </ApplicationShell>
   )
 }
 

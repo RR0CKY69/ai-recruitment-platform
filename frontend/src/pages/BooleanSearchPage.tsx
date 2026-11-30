@@ -5,7 +5,7 @@ import { useAuth } from '../features/auth/AuthContext'
 import { fetchJobs } from '../features/dashboard/api'
 import { generateBooleanQuery, splitKeywords } from '../features/booleanSearch/query'
 import type { BooleanOperator, BooleanSearchTemplate } from '../features/booleanSearch/query'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import StyledSelect from '../components/shared/StyledSelect'
 
 export default function BooleanSearchPage() {
@@ -56,8 +56,7 @@ export default function BooleanSearchPage() {
   }
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <div className="page-header">
@@ -215,7 +214,7 @@ export default function BooleanSearchPage() {
           </section>
         </div>
       </main>
-    </div>
+    </ApplicationShell>
   )
 }
 
@@ -234,10 +233,10 @@ function KeywordField({
 }) {
   return (
     <div>
-      <label htmlFor={id} className="mb-2 block text-sm font-medium text-slate-300">{label}</label>
+      <label htmlFor={id} className="form-field-label">{label}</label>
       <input
         id={id}
-        className="input-shell h-11 py-2"
+        className="input-shell"
         value={value}
         placeholder={placeholder}
         onChange={event => onChange(event.target.value)}

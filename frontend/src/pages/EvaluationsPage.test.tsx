@@ -111,6 +111,18 @@ const assignedCandidates = [
     sources: [],
     stage: 'REVIEWING',
   },
+  {
+    candidate_id: 'candidate-pending',
+    full_name: 'Pending Person',
+    email: 'pending@example.com',
+    current_title: 'Developer',
+    summary: 'Pending profile',
+    experience_years: 2,
+    location: 'Remote',
+    skills: [],
+    sources: [],
+    stage: 'REVIEWING',
+  },
 ]
 
 const jobBCandidates = [
@@ -159,6 +171,28 @@ function mockEvaluations(...responses: object[][]) {
       return Promise.resolve({ data: jobBCandidates })
     }
 
+    if (url === '/evaluations/readiness') {
+      return Promise.resolve({
+        data: {
+          total_pairs: 2,
+          reviewed_pairs: 1,
+          pending_pairs: 1,
+          completion_percent: 50,
+          label_distribution: [{ label: 0, count: 0 }, { label: 1, count: 1 }, { label: 2, count: 0 }],
+          jobs_total: 1,
+          jobs_complete: 0,
+          jobs_incomplete: [],
+          unmapped_records: [],
+          conflicts: [],
+          duplicate_pairs: 0,
+          target_verified_pairs: 300,
+          target_class2_examples: 50,
+          target_complete_job_groups: 20,
+          target_jobs: 20,
+        },
+      })
+    }
+
     if (url === '/evaluations') {
       const response =
         responses[Math.min(evaluationCall, responses.length - 1)]
@@ -200,10 +234,10 @@ test('prefills the current reviewer label and existing feedback for editing', as
 
   const dialog = await screen.findByRole('dialog', { name: 'Edit evaluation' })
   expect(dialog).toBeVisible()
-  expect(dialog).toHaveClass('fixed', 'inset-0')
+  expect(dialog.closest('.fixed')).not.toBeNull()
 
   expect(screen.getByText('Another reviewer feedback').closest('tr')).toHaveTextContent('Read-only')
-  expect(screen.getByRole('combobox', { name: 'Relevance label' })).toHaveTextContent('1 - Partial')
+  expect(screen.getByRole('combobox', { name: 'Relevance label' })).toHaveTextContent('1 - Partially relevant')
   expect(screen.getByRole('textbox', { name: 'Feedback' })).toHaveValue('Existing feedback')
 })
 
@@ -312,7 +346,7 @@ test('shows updated label and feedback after the invalidated query refetches', a
 
   expect(row).not.toBeNull()
   expect(within(row!).getByText('2')).toBeInTheDocument()
-  expect(apiClient.get).toHaveBeenCalledTimes(4)
+  expect(vi.mocked(apiClient.get).mock.calls.filter(([url]) => url === '/evaluations')).toHaveLength(2)
 })
 
 test.each([
@@ -328,4 +362,45 @@ test.each([
   fireEvent.click(screen.getByRole('button', { name: 'Save' }))
 
   expect(await screen.findByText(message)).toBeInTheDocument()
+})
+
+test('shows per-job review completion progress', async () => {
+  mockEvaluations([ownEvaluation])
+  renderPage()
+
+  const progress = await screen.findByTestId('review-progress')
+  expect(progress).toHaveTextContent('1/2 reviewed (50%)')
+})
+
+test('filters evaluations by pending and completed status tabs', async () => {
+  const user = userEvent.setup()
+  const pendingEvaluation = {
+    ...ownEvaluation,
+    evaluation_id: 'evaluation-pending',
+    candidate_id: 'candidate-pending',
+    candidate_name: 'Pending Person',
+    relevance_label: null,
+    review_status: 'needs_human_review' as const,
+    reviewer_id: null,
+    reviewer_name: null,
+    notes: [],
+  }
+
+  mockEvaluations([ownEvaluation, pendingEvaluation])
+  renderPage()
+
+  expect(await screen.findByText('Alice')).toBeInTheDocument()
+  expect(screen.getByText('Pending Person')).toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Pending' }))
+  expect(screen.queryByText('Alice')).not.toBeInTheDocument()
+  expect(screen.getByText('Pending Person')).toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Completed' }))
+  expect(screen.getByText('Alice')).toBeInTheDocument()
+  expect(screen.queryByText('Pending Person')).not.toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'All' }))
+  expect(screen.getByText('Alice')).toBeInTheDocument()
+  expect(screen.getByText('Pending Person')).toBeInTheDocument()
 })

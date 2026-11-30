@@ -6,11 +6,12 @@ import { useAuth } from '../features/auth/AuthContext'
 import { fetchJobs, type Job } from '../features/dashboard/api'
 import { createJob, updateJob, type JobInput, type JobStatus } from '../features/jobs/api'
 import { getApiErrorMessage } from '../lib/apiErrors'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import SearchField from '../components/shared/SearchField'
 import ModalDialog from '../components/shared/ModalDialog'
 import StyledSelect from '../components/shared/StyledSelect'
-import { EmptyState, StatusBadge } from '../components/shared/Primitives'
+import { EmptyState, ErrorState, LoadingState, StatusBadge } from '../components/shared/Primitives'
+import JobDocumentImportDialog from '../components/imports/JobDocumentImportDialog'
 
 const statuses: JobStatus[] = ['DRAFT', 'OPEN', 'ON_HOLD', 'CLOSED']
 const statusOptions = [
@@ -75,12 +76,14 @@ export default function JobsPage() {
   const [statusFilter, setStatusFilter] = useState('ALL')
   const [editingJob, setEditingJob] = useState<Job | null>(null)
   const [creating, setCreating] = useState(false)
+  const [importingJob, setImportingJob] = useState(false)
 
   const createMutation = useMutation({
     mutationFn: (input: JobInput) => createJob({ ...input, workspace_id: workspaceId! }),
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ['jobs', workspaceId] })
       setCreating(false)
+      setImportingJob(false)
     },
   })
   const updateMutation = useMutation({
@@ -97,8 +100,7 @@ export default function JobsPage() {
   )
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
           <div className="page-header">
@@ -107,9 +109,12 @@ export default function JobsPage() {
               <h1 className="page-title">Jobs</h1>
               <p className="mt-2 text-sm text-slate-400">Manage open roles and track their assigned candidates.</p>
             </div>
-            <button type="button" className="button-primary inline-flex items-center justify-center gap-2" onClick={() => setCreating(true)}>
-              <Plus size={17} aria-hidden="true" /> Create job
-            </button>
+             <div className="flex flex-wrap gap-2">
+               <button type="button" className="button-secondary" onClick={() => setImportingJob(true)}>Import job description</button>
+               <button type="button" className="button-primary inline-flex items-center justify-center gap-2" onClick={() => setCreating(true)}>
+                 <Plus size={17} aria-hidden="true" /> Create job
+               </button>
+             </div>
           </div>
 
           <div className="mb-5 grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
@@ -122,9 +127,9 @@ export default function JobsPage() {
             />
           </div>
 
-          {!workspaceId && <p className="text-sm text-slate-300">Select a workspace to view its jobs.</p>}
-          {jobsQuery.isLoading && <p role="status" className="text-sm text-slate-300">Loading workspace jobs...</p>}
-          {jobsQuery.isError && <p role="alert" className="text-sm text-red-300">{getApiErrorMessage(jobsQuery.error, 'Failed to load workspace jobs.')}</p>}
+          {!workspaceId && <EmptyState title="Select a workspace" description="Choose a workspace from the sidebar to view its jobs." />}
+          {jobsQuery.isLoading && <LoadingState label="Loading workspace jobs..." />}
+          {jobsQuery.isError && <ErrorState title="Unable to load jobs" description={getApiErrorMessage(jobsQuery.error, 'Failed to load workspace jobs.')} />}
           {workspaceId && !jobsQuery.isLoading && !jobsQuery.isError && jobs.length === 0 && (
             <EmptyState
               title={(query || statusFilter !== 'ALL') ? 'No matching jobs' : 'No jobs in this workspace'}
@@ -160,7 +165,7 @@ export default function JobsPage() {
                         <td>
                           <button
                             type="button"
-                            className="button-ghost inline-flex items-center gap-2 px-3 py-2 text-xs"
+                            className="button-ghost inline-flex items-center gap-2 text-xs"
                             aria-label={`Edit ${job.title}`}
                             onClick={() => setEditingJob(job)}
                           >
@@ -191,7 +196,7 @@ export default function JobsPage() {
                   </div>
                   <button
                     type="button"
-                    className="button-ghost mt-3 inline-flex items-center gap-2 px-3 py-2 text-xs"
+                    className="button-ghost mt-3 inline-flex items-center gap-2 text-xs"
                     aria-label={`Edit ${job.title}`}
                     onClick={() => setEditingJob(job)}
                   >
@@ -218,7 +223,22 @@ export default function JobsPage() {
         }}
         onSubmit={input => editingJob ? updateMutation.mutate(input) : createMutation.mutate(input)}
       />
-    </div>
+      {workspaceId && (
+        <JobDocumentImportDialog
+          open={importingJob}
+          workspaceId={workspaceId}
+          onClose={() => {
+            setImportingJob(false)
+            createMutation.reset()
+          }}
+          onConfirm={(input: JobInput) => {
+            createMutation.mutate(input)
+          }}
+          pending={createMutation.isPending}
+          submitError={createMutation.error}
+        />
+      )}
+    </ApplicationShell>
   )
 }
 
@@ -254,33 +274,33 @@ export function JobEditorDialog({
     <ModalDialog open={open} title={job ? 'Edit job' : 'Create job'} onClose={onClose}>
       <form className="space-y-4" onSubmit={submit}>
         <label className="form-field">
-          <span>Job title *</span>
+          <span className="form-field-label">Job title *</span>
           <input required maxLength={200} className="input-shell" value={draft.title} onChange={event => setField('title', event.target.value)} />
         </label>
         <label className="form-field">
-          <span>Job description *</span>
+          <span className="form-field-label">Job description *</span>
           <textarea required rows={4} className="textarea-shell" value={draft.description} onChange={event => setField('description', event.target.value)} />
         </label>
         <label className="form-field">
-          <span>Required skills</span>
+          <span className="form-field-label">Required skills</span>
           <input className="input-shell" value={draft.requiredSkills} onChange={event => setField('requiredSkills', event.target.value)} placeholder="Python, SQL, ..." />
-          <span className="text-xs text-slate-400">Separate skills with commas.</span>
+          <span className="form-field-hint">Separate skills with commas.</span>
         </label>
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="form-field">
-            <span>Employment type</span>
+            <span className="form-field-label">Employment type</span>
             <input maxLength={100} className="input-shell" value={draft.employmentType} onChange={event => setField('employmentType', event.target.value)} />
           </label>
           <label className="form-field">
-            <span>Location</span>
+            <span className="form-field-label">Location</span>
             <input maxLength={200} className="input-shell" value={draft.location} onChange={event => setField('location', event.target.value)} />
           </label>
           <label className="form-field">
-            <span>Minimum experience (years)</span>
+            <span className="form-field-label">Minimum experience (years)</span>
             <input type="number" min="0" step="1" className="input-shell" value={draft.experience} onChange={event => setField('experience', event.target.value)} />
           </label>
           <label className="form-field">
-            <span>Status</span>
+            <span className="form-field-label">Status</span>
             <StyledSelect
               aria-label="Job status"
               value={draft.status}
@@ -289,8 +309,8 @@ export function JobEditorDialog({
             />
           </label>
         </div>
-        {!!error && <p role="alert" className="text-sm text-red-300">{getApiErrorMessage(error, 'Unable to save this job.')}</p>}
-        <div className="flex flex-wrap justify-end gap-3 pt-1">
+        {!!error && <p role="alert" className="form-field-error">{getApiErrorMessage(error, 'Unable to save this job.')}</p>}
+        <div className="form-actions">
           <button type="button" className="button-ghost" disabled={pending} onClick={onClose}>Cancel</button>
           <button type="submit" className="button-primary" disabled={pending}>
             {pending ? 'Saving...' : job ? 'Save changes' : 'Create job'}

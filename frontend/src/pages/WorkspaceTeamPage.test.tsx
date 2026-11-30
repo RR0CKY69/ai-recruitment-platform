@@ -136,7 +136,7 @@ test('displays workspace details and team members', async () => {
 
   expect(await screen.findByRole('heading', { name: 'Recruiting' })).toBeInTheDocument()
   expect(screen.getByText('Slug: recruiting')).toBeInTheDocument()
-  expect(screen.getByText('Admin User')).toBeInTheDocument()
+  expect(screen.getAllByText('Admin User')).toHaveLength(2)
   expect(screen.getByText('Recruiter Two')).toBeInTheDocument()
   expect(screen.getByText('recruiter@example.test')).toBeInTheDocument()
 })

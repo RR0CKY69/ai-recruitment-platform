@@ -14,7 +14,7 @@ import {
   type WorkspaceRole,
 } from '../features/workspaces/api'
 import { getApiErrorMessage } from '../lib/apiErrors'
-import Sidebar from '../components/layout/Sidebar'
+import ApplicationShell from '../components/layout/ApplicationShell'
 import ModalDialog from '../components/shared/ModalDialog'
 import ConfirmationDialog from '../components/shared/ConfirmationDialog'
 import {
@@ -169,8 +169,7 @@ export default function WorkspaceTeamPage() {
   }
 
   return (
-    <div className="app-shell flex">
-      <Sidebar />
+    <ApplicationShell>
 
       <main className="min-w-0 flex-1 p-4 md:p-6">
         <div className="page-shell">
@@ -454,7 +453,7 @@ export default function WorkspaceTeamPage() {
       >
         <form className="space-y-4" onSubmit={handleAddMember}>
           <label className="form-field">
-            <span>Email address *</span>
+            <span className="form-field-label">Email address *</span>
             <input
               autoFocus
               type="email"
@@ -468,7 +467,7 @@ export default function WorkspaceTeamPage() {
           </label>
 
           <label className="form-field">
-            <span>Workspace role</span>
+            <span className="form-field-label">Workspace role</span>
             <StyledSelect
               value={memberRole}
               options={[
@@ -490,7 +489,7 @@ export default function WorkspaceTeamPage() {
             />
           )}
 
-          <div className="flex justify-end gap-3">
+          <div className="form-actions">
             <button
               type="button"
               className="button-ghost"
@@ -534,6 +533,6 @@ export default function WorkspaceTeamPage() {
           if (removingMember) removeMutation.mutate(removingMember.user_id)
         }}
       />
-    </div>
+    </ApplicationShell>
   )
 }

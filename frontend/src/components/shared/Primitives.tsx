@@ -129,13 +129,13 @@ export function FormField({ id, label, required = false, hint, error, children }
     <div className="space-y-2">
       <label
         htmlFor={id}
-        className={`block text-sm font-medium text-slate-300 ${required ? "after:ml-1 after:text-indigo-300 after:content-['*']" : ''}`}
+        className={`form-field-label ${required ? "after:ml-1 after:text-indigo-300 after:content-['*']" : ''}`}
       >
         {label}
       </label>
       {children}
-      {hint && <p id={hintId} className="text-xs leading-5 text-slate-400">{hint}</p>}
-      {error && <p id={errorId} className="text-xs text-red-300">{error}</p>}
+      {hint && <p id={hintId} className="form-field-hint">{hint}</p>}
+      {error && <p id={errorId} className="form-field-error">{error}</p>}
     </div>
   )
 }

@@ -103,8 +103,8 @@ export default function RegisterPage() {
   }
 
   return (
-    <div className="app-shell flex min-h-screen items-center justify-center p-4 sm:p-8">
-      <div className="panel grid w-full max-w-5xl overflow-hidden lg:grid-cols-[1.05fr_0.95fr]">
+    <div className="auth-shell app-shell flex min-h-screen items-center justify-center p-4 sm:p-8">
+      <div className="auth-panel panel grid w-full max-w-5xl overflow-hidden lg:grid-cols-[1.05fr_0.95fr]">
         <aside className="relative hidden flex-col justify-between overflow-hidden bg-[radial-gradient(circle_at_top_left,_rgba(99,102,241,0.25),_transparent_32%),linear-gradient(135deg,#0f172a,#111827_42%,#0b0f19)] p-8 lg:flex lg:p-10">
           <div className="absolute inset-0 opacity-30" aria-hidden="true">
             <div className="absolute left-10 top-12 h-40 w-40 rounded-full bg-indigo-500/25 blur-3xl" />
@@ -126,7 +126,7 @@ export default function RegisterPage() {
         </aside>
 
         <main className="flex items-center justify-center bg-slate-950/70 p-6 sm:p-8 lg:p-10">
-          <div className="w-full max-w-md">
+          <div className="auth-form w-full max-w-md">
             <Brand size="large" className="mb-7 lg:hidden" />
             <PageHeader
               eyebrow="Get started"
@@ -198,7 +198,7 @@ export default function RegisterPage() {
                       aria-label={showPasswords ? 'Hide passwords' : 'Show passwords'}
                       aria-pressed={showPasswords}
                       onClick={() => setShowPasswords(current => !current)}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg p-2 text-slate-400 transition hover:bg-slate-800 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-400"
+                      className="button-icon absolute right-2 top-1/2 -translate-y-1/2"
                     >
                       {showPasswords ? <EyeOff size={17} aria-hidden="true" /> : <Eye size={17} aria-hidden="true" />}
                     </button>
@@ -234,12 +234,12 @@ export default function RegisterPage() {
                   />
                 </FormField>
 
-                {apiError && <p role="alert" className="rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm leading-6 text-red-200">{apiError}</p>}
+                {apiError && <p role="alert" className="form-field-error">{apiError}</p>}
 
                 <button
                   type="submit"
                   disabled={isSubmitting}
-                  className="button-primary flex w-full items-center justify-center gap-2 disabled:cursor-not-allowed disabled:opacity-70"
+                  className="button-primary flex w-full items-center justify-center gap-2"
                 >
                   {isSubmitting ? 'Creating account...' : 'Create account'}
                   {!isSubmitting && <ArrowRight size={18} aria-hidden="true" />}
