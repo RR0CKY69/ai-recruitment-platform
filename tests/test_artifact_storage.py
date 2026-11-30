@@ -473,6 +473,27 @@ def test_tigris_read_only_client_cannot_upload(monkeypatch):
         storage.upload_metadata("0.1.0-exp", {"version": "0.1.0-exp"})
 
 
+def test_tigris_read_only_client_cannot_delete(monkeypatch):
+    """ReadOnly delete_object must raise before any network request."""
+    delete_called = False
+
+    def client_factory(self, write: bool = False):
+        nonlocal delete_called
+        if write:
+            # Record that a write client was requested (delete would use write).
+            delete_called = True
+        return FakeS3Client()
+
+    monkeypatch.setattr(TigrisArtifactStorage, "_client", client_factory)
+    storage = TigrisArtifactStorage(_tigris_settings(), read_only=True)
+
+    with pytest.raises(ArtifactStorageError, match="cannot delete objects"):
+        storage.delete_object("suitability/versions/0.1.0-exp/model.joblib")
+
+    # The write client's delete_object was never invoked.
+    assert not delete_called
+
+
 def test_tigris_missing_artifact_and_metadata(monkeypatch):
     storage = _make_tigris_storage(monkeypatch)
     assert storage.model_exists("missing") is False

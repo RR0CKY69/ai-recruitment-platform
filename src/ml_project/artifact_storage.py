@@ -530,7 +530,9 @@ class TigrisArtifactStorage(ArtifactStorage):
 
     def delete_object(self, key: str) -> None:
         if self._read_only:
-            return
+            raise ArtifactStorageError(
+                "A read-only Tigris client cannot delete objects."
+            )
         try:
             self._client(write=True).delete_object(Bucket=self.bucket, Key=key)
         except (self._ClientError, self._BotoCoreError) as error:
