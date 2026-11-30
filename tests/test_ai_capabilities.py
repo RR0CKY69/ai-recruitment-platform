@@ -264,6 +264,177 @@ def test_suitability_cache_reloads_lifecycle_metadata(db, seeded, tmp_path):
         )
 
 
+def test_suitability_missing_readonly_credentials_during_inference(monkeypatch):
+    """Missing ReadOnly credentials during metadata lookup → CapabilityUnavailable."""
+    from ml_project.artifact_storage import ArtifactStorageError
+    from ml_project.config import ArtifactStorageSettings
+
+    class NoCredsStorage:
+        def download_metadata(self, version):
+            raise ArtifactStorageError(
+                "Tigris credentials are not configured for this operation."
+            )
+
+    settings = ArtifactStorageSettings(
+        backend="tigris",
+        bucket="apex-recruit-ml-artifacts",
+        endpoint_url="https://t3.storage.dev",
+        region="auto",
+        read_access_key_id=None,
+        read_secret_access_key=None,
+        write_access_key_id="write-key",
+        write_secret_access_key="write-secret",
+    )
+
+    monkeypatch.setattr(
+        "ml_project.artifact_storage.get_artifact_storage",
+        lambda settings, read_only=False: NoCredsStorage(),
+    )
+
+    with pytest.raises(CapabilityUnavailable, match="could not read suitability metadata"):
+        suitability._load_model_from_storage(settings)
+
+
+def test_suitability_tigris_metadata_download_failure(monkeypatch):
+    """Tigris metadata download failure during inference → CapabilityUnavailable."""
+    from ml_project.artifact_storage import ArtifactStorageError
+    from ml_project.config import ArtifactStorageSettings
+
+    class FailingStorage:
+        def download_metadata(self, version):
+            raise ArtifactStorageError("Tigris unavailable while downloading metadata")
+
+    settings = ArtifactStorageSettings(
+        backend="tigris",
+        bucket="apex-recruit-ml-artifacts",
+        endpoint_url="https://t3.storage.dev",
+        region="auto",
+        read_access_key_id="read-key",
+        read_secret_access_key="read-secret",
+        write_access_key_id="write-key",
+        write_secret_access_key="write-secret",
+    )
+
+    monkeypatch.setattr(
+        "ml_project.artifact_storage.get_artifact_storage",
+        lambda settings, read_only=False: FailingStorage(),
+    )
+
+    with pytest.raises(CapabilityUnavailable, match="could not read suitability metadata"):
+        suitability._load_model_from_storage(settings)
+
+
+def test_suitability_tigris_verification_network_failure(monkeypatch):
+    """Tigris verification network failure → CapabilityUnavailable."""
+    from ml_project.artifact_storage import ArtifactStorageError
+    from ml_project.config import ArtifactStorageSettings
+
+    class VerifyFailStorage:
+        def download_metadata(self, version):
+            return {
+                "artifact": {"sha256": "abc123"},
+                "lifecycle_status": "experimental",
+            }
+
+        def verify_model_sha256(self, version, expected_sha):
+            raise ArtifactStorageError("Tigris unavailable during verification")
+
+    settings = ArtifactStorageSettings(
+        backend="tigris",
+        bucket="apex-recruit-ml-artifacts",
+        endpoint_url="https://t3.storage.dev",
+        region="auto",
+        read_access_key_id="read-key",
+        read_secret_access_key="read-secret",
+        write_access_key_id="write-key",
+        write_secret_access_key="write-secret",
+    )
+
+    monkeypatch.setattr(
+        "ml_project.artifact_storage.get_artifact_storage",
+        lambda settings, read_only=False: VerifyFailStorage(),
+    )
+
+    with pytest.raises(
+        CapabilityUnavailable, match="checksum verification failed"
+    ):
+        suitability._load_model_from_storage(settings)
+
+
+def test_suitability_tigris_metadata_exists_failure(monkeypatch):
+    """Tigris metadata_exists() failure during probe → CapabilityUnavailable."""
+    from ml_project.artifact_storage import ArtifactStorageError
+    from ml_project.config import ArtifactStorageSettings
+
+    class MetadataExistsFailStorage:
+        def metadata_exists(self, version):
+            raise ArtifactStorageError(
+                "Tigris unavailable while checking metadata existence"
+            )
+
+    settings = ArtifactStorageSettings(
+        backend="tigris",
+        bucket="apex-recruit-ml-artifacts",
+        endpoint_url="https://t3.storage.dev",
+        region="auto",
+        read_access_key_id="read-key",
+        read_secret_access_key="read-secret",
+        write_access_key_id="write-key",
+        write_secret_access_key="write-secret",
+    )
+
+    monkeypatch.setattr(
+        "ml_project.artifact_storage.get_artifact_storage",
+        lambda settings, read_only=False: MetadataExistsFailStorage(),
+    )
+
+    with pytest.raises(
+        CapabilityUnavailable, match="could not check suitability metadata existence"
+    ):
+        suitability._probe_model_from_storage(settings)
+
+
+def test_suitability_tigris_download_model_failure(monkeypatch):
+    """Tigris download_model() failure during inference → CapabilityUnavailable."""
+    from ml_project.artifact_storage import ArtifactStorageError
+    from ml_project.config import ArtifactStorageSettings
+
+    class DownloadFailStorage:
+        def download_metadata(self, version):
+            return {
+                "artifact": {"sha256": "abc123"},
+                "lifecycle_status": "experimental",
+                "feature_columns": ["tfidf_similarity"],
+            }
+
+        def verify_model_sha256(self, version, expected_sha):
+            return True
+
+        def download_model(self, version):
+            raise ArtifactStorageError("Tigris unavailable while downloading model")
+
+    settings = ArtifactStorageSettings(
+        backend="tigris",
+        bucket="apex-recruit-ml-artifacts",
+        endpoint_url="https://t3.storage.dev",
+        region="auto",
+        read_access_key_id="read-key",
+        read_secret_access_key="read-secret",
+        write_access_key_id="write-key",
+        write_secret_access_key="write-secret",
+    )
+
+    monkeypatch.setattr(
+        "ml_project.artifact_storage.get_artifact_storage",
+        lambda settings, read_only=False: DownloadFailStorage(),
+    )
+
+    with pytest.raises(
+        CapabilityUnavailable, match="could not download suitability artifact"
+    ):
+        suitability._load_model_from_storage(settings)
+
+
 def test_ranking_orders_experimental_scores_and_reports_readiness(db, seeded):
     predictions = [
         {"candidate_id": "a", "candidate_name": "A", "predicted_label": 0, "expected_relevance": 0.4},

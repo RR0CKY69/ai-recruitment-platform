@@ -11,14 +11,17 @@ No database writes. Probabilities are uncalibrated and are labelled as such.
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 from typing import Any
 
+import joblib
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities.status import CapabilityUnavailable
+from ml_project.config import get_effective_artifact_storage_settings, get_environment
 from ml_project.feature_extraction import FEATURE_COLUMNS, extract_pair_features, pool_tfidf_scores
 from ml_project.model_registry import ModelRegistry, ModelVersionID, RegistryError
 from ml_project.models import Candidate, Job, JobRequirement
@@ -36,12 +39,193 @@ CLASS_LABELS: dict[int, str] = {
 _model_cache: dict[str, tuple[int, int, Any, dict[str, Any]]] = {}
 _probe_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
+#: Caches for storage-backed (Tigris) inference. Keyed by model version.
+_storage_model_cache: dict[str, tuple[str, Any, dict[str, Any]]] = {}
+
+_ACCEPTABLE_LIFECYCLE = {"experimental", "candidate", "approved"}
+
+
+def _storage_settings() -> Any:
+    """Resolve artifact storage settings.
+
+    Non-production falls back to local filesystem mode when Tigris is
+    misconfigured (so local development and tests keep working); production
+    Tigris inference requires ReadOnly credentials and never falls back to
+    local storage.
+    """
+    try:
+        settings, _note = get_effective_artifact_storage_settings()
+    except RuntimeError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"artifact storage is misconfigured: {error}"
+        ) from error
+    if (
+        settings.is_tigris
+        and get_environment() == "production"
+        and not (settings.read_access_key_id and settings.read_secret_access_key)
+    ):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            "Production Tigris inference requires ReadOnly artifact credentials "
+            "(ML_ARTIFACT_READ_ACCESS_KEY_ID / ML_ARTIFACT_READ_SECRET_ACCESS_KEY).",
+        )
+    return settings
+
+
+def _load_model_from_storage(settings: Any) -> tuple[Any, dict[str, Any]]:
+    """Load and verify the serving suitability model from Tigris storage."""
+    from ml_project.artifact_storage import ArtifactStorageError, get_artifact_storage
+
+    storage = get_artifact_storage(settings, read_only=True)
+    model_id = model_version_id()
+    version = model_id.version
+
+    try:
+        metadata = storage.download_metadata(version)
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"could not read suitability metadata: {error}"
+        ) from error
+    lifecycle = metadata.get("lifecycle_status")
+    if lifecycle == "rejected":
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability snapshot {model_id.metadata_id} is rejected",
+        )
+    if lifecycle not in _ACCEPTABLE_LIFECYCLE:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability snapshot has invalid lifecycle status {lifecycle!r}",
+        )
+    expected_sha = (metadata.get("artifact") or {}).get("sha256")
+    if not expected_sha:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"no artifact checksum registered for {model_id.metadata_id}",
+        )
+    try:
+        if not storage.verify_model_sha256(version, expected_sha):
+            raise CapabilityUnavailable(
+                CAPABILITY_KEY,
+                f"registered suitability artifact failed checksum verification: {model_id.metadata_id}",
+            )
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability artifact checksum verification failed: {error}",
+        ) from error
+    columns = metadata.get("feature_columns")
+    if not isinstance(columns, list):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, "registered suitability metadata has no feature schema"
+        )
+    unknown = set(columns) - set(FEATURE_COLUMNS)
+    if unknown:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability metadata uses unknown features: {sorted(unknown)}",
+        )
+    cached = _storage_model_cache.get(version)
+    if cached is not None and cached[0] == expected_sha:
+        return cached[1], cached[2]
+    try:
+        data = storage.download_model(version)
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"could not download suitability artifact: {error}"
+        ) from error
+    try:
+        estimator = joblib.load(io.BytesIO(data))
+    except Exception as error:  # pragma: no cover - corrupted artifact
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability artifact could not be deserialized: {error}",
+        ) from error
+    if not hasattr(estimator, "predict"):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"Registered artifact for {model_id.metadata_id} is not a fitted estimator.",
+        )
+    _storage_model_cache[version] = (expected_sha, estimator, metadata)
+    return estimator, metadata
+
+
+def _probe_model_from_storage(settings: Any) -> dict[str, Any]:
+    """Check Tigris storage readiness without deserializing the estimator."""
+    from ml_project.artifact_storage import ArtifactStorageError, get_artifact_storage
+
+    storage = get_artifact_storage(settings, read_only=True)
+    model_id = model_version_id()
+    version = model_id.version
+
+    try:
+        if not storage.metadata_exists(version):
+            raise CapabilityUnavailable(
+                CAPABILITY_KEY,
+                f"no registered suitability metadata for {model_id.metadata_id} in Tigris storage; register a snapshot first",
+            )
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"could not check suitability metadata existence: {error}",
+        ) from error
+    try:
+        metadata = storage.download_metadata(version)
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"could not read suitability metadata: {error}"
+        ) from error
+    lifecycle = metadata.get("lifecycle_status")
+    if lifecycle == "rejected":
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability snapshot {model_id.metadata_id} is rejected",
+        )
+    if lifecycle not in _ACCEPTABLE_LIFECYCLE:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability snapshot has invalid lifecycle status {lifecycle!r}",
+        )
+    expected_sha = (metadata.get("artifact") or {}).get("sha256")
+    if not expected_sha:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"no artifact checksum registered for {model_id.metadata_id}",
+        )
+    try:
+        if not storage.verify_model_sha256(version, expected_sha):
+            raise CapabilityUnavailable(
+                CAPABILITY_KEY,
+                f"registered suitability artifact failed checksum verification: {model_id.metadata_id}",
+            )
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability artifact checksum verification failed: {error}",
+        ) from error
+    columns = metadata.get("feature_columns")
+    if not isinstance(columns, list):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, "registered suitability metadata has no feature schema"
+        )
+    unknown = set(columns) - set(FEATURE_COLUMNS)
+    if unknown:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"registered suitability metadata uses unknown features: {sorted(unknown)}",
+        )
+    return metadata
+
 
 def model_version_id() -> ModelVersionID:
     return ModelVersionID(MODEL_NAME, MODEL_VERSION)
 
 
 def _load_model(registry_root: Path | None) -> tuple[Any, dict[str, Any]]:
+    settings = _storage_settings()
+    if settings.is_tigris:
+        return _load_model_from_storage(settings)
+    # Local filesystem mode: existing behaviour, unchanged.
     registry = ModelRegistry(registry_root)
     model_id = model_version_id()
     metadata = probe_model(registry_root)
@@ -64,6 +248,10 @@ def _load_model(registry_root: Path | None) -> tuple[Any, dict[str, Any]]:
 
 def probe_model(registry_root: Path | None = None) -> dict[str, Any]:
     """Check registry readiness without deserializing the estimator."""
+    settings = _storage_settings()
+    if settings.is_tigris:
+        return _probe_model_from_storage(settings)
+    # Local filesystem mode: existing behaviour, unchanged.
     registry = ModelRegistry(registry_root)
     model_id = model_version_id()
     metadata_path = registry.metadata_path(model_id)

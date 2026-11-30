@@ -407,3 +407,168 @@ def get_refresh_token_settings() -> RefreshTokenSettings:
         cookie_domain=cookie_domain,
         hash_secret=hash_secret,
     )
+
+
+# ---------------------------------------------------------------------------
+# Artifact storage configuration (B3 — Tigris object storage integration)
+# ---------------------------------------------------------------------------
+
+ARTIFACT_STORAGE_BACKEND_ENV = "ML_ARTIFACT_STORAGE_BACKEND"
+ARTIFACT_STORAGE_BUCKET_ENV = "ML_ARTIFACT_BUCKET"
+ARTIFACT_STORAGE_ENDPOINT_ENV = "ML_ARTIFACT_ENDPOINT_URL"
+ARTIFACT_STORAGE_REGION_ENV = "ML_ARTIFACT_REGION"
+ARTIFACT_STORAGE_WRITE_KEY_ENV = "ML_ARTIFACT_WRITE_ACCESS_KEY_ID"
+ARTIFACT_STORAGE_WRITE_SECRET_ENV = "ML_ARTIFACT_WRITE_SECRET_ACCESS_KEY"
+ARTIFACT_STORAGE_READ_KEY_ENV = "ML_ARTIFACT_READ_ACCESS_KEY_ID"
+ARTIFACT_STORAGE_READ_SECRET_ENV = "ML_ARTIFACT_READ_SECRET_ACCESS_KEY"
+
+SUPPORTED_ARTIFACT_BACKENDS = frozenset({"local", "tigris"})
+DEFAULT_ARTIFACT_STORAGE_BACKEND = "local"
+
+#: Top-level object prefix for every suitability artifact. Immutable versioned
+#: layout: suitability/versions/{version}/model.joblib  and
+#: suitability/versions/{version}/metadata.json
+ARTIFACT_OBJECT_PREFIX = "suitability"
+
+
+@dataclass(frozen=True)
+class ArtifactStorageSettings:
+    """Resolved artifact storage configuration.
+
+    ``local`` mode keeps artifacts on the filesystem (existing behaviour,
+    unchanged). ``tigris`` mode stores them in the Tigris bucket using the
+    separate ReadWrite (training/upload) and ReadOnly (production inference)
+    credentials.
+    """
+
+    backend: str
+    bucket: str | None
+    endpoint_url: str | None
+    region: str | None
+    write_access_key_id: str | None
+    write_secret_access_key: str | None
+    read_access_key_id: str | None
+    read_secret_access_key: str | None
+
+    @property
+    def is_local(self) -> bool:
+        return self.backend == "local"
+
+    @property
+    def is_tigris(self) -> bool:
+        return self.backend == "tigris"
+
+
+def get_artifact_storage_settings() -> ArtifactStorageSettings:
+    """Resolve and validate artifact storage settings from the environment.
+
+    Local mode requires no storage credentials. Tigris mode requires the
+    bucket, endpoint, and region. Credentials are validated per-operation
+    rather than at initialization: ReadOnly credentials are required for
+    read operations (production inference), and ReadWrite credentials are
+    required for write operations (training/upload). This lets a training
+    operation initialize with only Write credentials, and an inference
+    operation initialize with only Read credentials.
+    """
+    load_dotenv(PROJECT_ROOT / ".env")
+    backend = (
+        os.getenv(ARTIFACT_STORAGE_BACKEND_ENV, DEFAULT_ARTIFACT_STORAGE_BACKEND)
+        .strip()
+        .lower()
+    )
+    if backend not in SUPPORTED_ARTIFACT_BACKENDS:
+        raise RuntimeError(
+            "ML_ARTIFACT_STORAGE_BACKEND must be one of "
+            f"{sorted(SUPPORTED_ARTIFACT_BACKENDS)}, got {backend!r}."
+        )
+
+    bucket = _env_str(ARTIFACT_STORAGE_BUCKET_ENV)
+    endpoint_url = _env_str(ARTIFACT_STORAGE_ENDPOINT_ENV)
+    region = _env_str(ARTIFACT_STORAGE_REGION_ENV)
+    write_key = _env_str(ARTIFACT_STORAGE_WRITE_KEY_ENV)
+    write_secret = _env_str(ARTIFACT_STORAGE_WRITE_SECRET_ENV)
+    read_key = _env_str(ARTIFACT_STORAGE_READ_KEY_ENV)
+    read_secret = _env_str(ARTIFACT_STORAGE_READ_SECRET_ENV)
+
+    if backend == "tigris":
+        required = {
+            "ML_ARTIFACT_BUCKET": bucket,
+            "ML_ARTIFACT_ENDPOINT_URL": endpoint_url,
+            "ML_ARTIFACT_REGION": region,
+        }
+        missing = [name for name, value in required.items() if not value]
+        if missing:
+            raise RuntimeError(
+                "Tigris artifact storage requires: " + ", ".join(sorted(missing))
+            )
+
+    return ArtifactStorageSettings(
+        backend=backend,
+        bucket=bucket,
+        endpoint_url=endpoint_url,
+        region=region,
+        write_access_key_id=write_key,
+        write_secret_access_key=write_secret,
+        read_access_key_id=read_key,
+        read_secret_access_key=read_secret,
+    )
+
+
+def _env_str(name: str) -> str | None:
+    value = os.getenv(name, "").strip()
+    return value or None
+
+
+def get_effective_artifact_storage_settings() -> tuple[ArtifactStorageSettings, str | None]:
+    """Resolve artifact storage settings.
+
+    Returns ``(settings, note)`` where ``note`` describes any worked-around
+    misconfiguration. Tigris mode with incomplete configuration fails clearly
+    in production; in non-production environments it falls back to local
+    filesystem mode so local development and tests keep working (the
+    ``storage_backend`` field on settings reports the effective backend).
+    """
+    try:
+        settings = get_artifact_storage_settings()
+    except RuntimeError as error:
+        if get_environment() == "production":
+            raise
+        local = ArtifactStorageSettings(
+            backend="local",
+            bucket=None,
+            endpoint_url=None,
+            region=None,
+            write_access_key_id=None,
+            write_secret_access_key=None,
+            read_access_key_id=None,
+            read_secret_access_key=None,
+        )
+        return (
+            local,
+            f"artifact storage misconfigured (using local fallback): {error}",
+        )
+
+    # Non-production: if Tigris is configured but ReadOnly credentials are
+    # missing, read operations (inference) cannot work. Fall back to local
+    # storage so development and tests keep using the filesystem registry.
+    if (
+        get_environment() != "production"
+        and settings.is_tigris
+        and not (settings.read_access_key_id and settings.read_secret_access_key)
+    ):
+        local = ArtifactStorageSettings(
+            backend="local",
+            bucket=None,
+            endpoint_url=None,
+            region=None,
+            write_access_key_id=settings.write_access_key_id,
+            write_secret_access_key=settings.write_secret_access_key,
+            read_access_key_id=None,
+            read_secret_access_key=None,
+        )
+        return (
+            local,
+            "Tigris ReadOnly credentials are missing; using local fallback.",
+        )
+
+    return settings, None

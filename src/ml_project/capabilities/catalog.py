@@ -20,9 +20,20 @@ from ml_project.capabilities.status import (
     CapabilityStatus,
     CapabilityUnavailable,
 )
+from ml_project.config import get_effective_artifact_storage_settings
 from ml_project.feature_extraction import build_training_dataset
 from ml_project.model_registry import ModelRegistry, ModelVersionID
 from ml_project.models import Candidate, EvaluationLabel, Job, JobCandidate
+
+try:  # artifact storage is optional; local mode does not require boto3
+    from ml_project.artifact_storage import ArtifactStorageError, get_artifact_storage
+except ImportError:  # pragma: no cover - import-time fallback
+    ArtifactStorageError = RuntimeError  # type: ignore[assignment,misc]
+
+    def get_artifact_storage(*_args, **_kwargs):  # type: ignore[no-redef]
+        raise RuntimeError("artifact storage module is unavailable")
+
+
 from ml_project.training_harness import dataset_fingerprint
 
 CAPABILITY_KEYS = (
@@ -35,9 +46,35 @@ CAPABILITY_KEYS = (
 
 
 def _suitability_status(registry_root: Path | None) -> tuple[CapabilityStatus, dict[str, Any]]:
-    registry = ModelRegistry(registry_root)
     model_id = ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION)
     registry_info: dict[str, Any] = {"model_version_id": model_id.metadata_id}
+
+    try:
+        settings, storage_note = get_effective_artifact_storage_settings()
+    except RuntimeError as error:
+        # Production Tigris misconfiguration: surface clearly, do not fall back
+        # to a potentially stale local model.
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=False,
+            integration="blocked: artifact storage misconfigured",
+            limitations=[f"artifact storage is misconfigured: {error}"],
+            details={"error": str(error), "registry": registry_info},
+        )
+        return status, registry_info
+    if storage_note:
+        registry_info["storage_note"] = storage_note
+
+    if settings.is_tigris:
+        return _suitability_status_tigris(settings, model_id, registry_info)
+
+    # Local filesystem mode: existing behaviour, unchanged.
+    registry = ModelRegistry(registry_root)
     if registry.metadata_path(model_id).is_file():
         metadata = registry.get_model_metadata(model_id)
         registry_info.update(
@@ -57,6 +94,7 @@ def _suitability_status(registry_root: Path | None) -> tuple[CapabilityStatus, d
                 "fold_count": metadata.get("fold_count"),
                 "rows_fitted": (metadata.get("extra") or {}).get("rows_fitted"),
                 "jobs_in_training": (metadata.get("extra") or {}).get("jobs_in_training"),
+                "storage_backend": "local",
                 "artifact_provisioned": registry.artifact_path(model_id).is_file(),
                 "artifact_loadable": False,
             }
@@ -135,6 +173,179 @@ def _suitability_status(registry_root: Path | None) -> tuple[CapabilityStatus, d
     return status, registry_info
 
 
+def _suitability_status_tigris(
+    settings: Any, model_id: ModelVersionID, registry_info: dict[str, Any]
+) -> tuple[CapabilityStatus, dict[str, Any]]:
+    """Suitability readiness when artifacts live in Tigris object storage."""
+    from ml_project.artifact_storage import get_artifact_storage
+
+    storage = get_artifact_storage(settings, read_only=True)
+    version = model_id.version
+    registry_info["storage_backend"] = "tigris"
+    registry_info["bucket"] = settings.bucket
+
+    metadata_available = False
+    artifact_available = False
+    try:
+        metadata_available = storage.metadata_exists(version)
+        artifact_available = storage.model_exists(version)
+    except ArtifactStorageError as error:
+        registry_info["storage_error"] = str(error)
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=False,
+            integration="blocked: Tigris storage unavailable",
+            limitations=[f"Tigris storage is unavailable: {error}"],
+            details={"registry": registry_info},
+        )
+        return status, registry_info
+    registry_info["metadata_available"] = metadata_available
+    registry_info["artifact_available"] = artifact_available
+
+    if not metadata_available:
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.NOT_TRAINED,
+            trained=False,
+            evaluated=False,
+            integration="unavailable until a snapshot is registered in Tigris",
+            limitations=[f"No registered suitability metadata for {model_id.metadata_id} in Tigris storage."],
+            details={"registry": registry_info},
+        )
+        return status, registry_info
+
+    try:
+        metadata = storage.download_metadata(version)
+    except ArtifactStorageError as error:
+        registry_info["storage_error"] = str(error)
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=False,
+            integration="blocked: could not read Tigris metadata",
+            limitations=[f"could not read suitability metadata from Tigris: {error}"],
+            details={"registry": registry_info},
+        )
+        return status, registry_info
+
+    registry_info.update(
+        {
+            "lifecycle_status": metadata.get("lifecycle_status"),
+            "model_name": metadata.get("model_name"),
+            "version": metadata.get("version"),
+            "dataset_fingerprint": metadata.get("dataset_fingerprint"),
+            "metrics": metadata.get("metrics", {}),
+            "algorithm": metadata.get("algorithm"),
+            "trained_at_utc": metadata.get("trained_at_utc"),
+            "registered_at_utc": metadata.get("registered_at_utc"),
+            "experiment_id": metadata.get("experiment_id"),
+            "feature_schema_version": metadata.get("feature_schema_version"),
+            "feature_columns": metadata.get("feature_columns", []),
+            "validation_strategy": metadata.get("validation_strategy"),
+            "fold_count": metadata.get("fold_count"),
+            "rows_fitted": (metadata.get("extra") or {}).get("rows_fitted"),
+            "jobs_in_training": (metadata.get("extra") or {}).get("jobs_in_training"),
+        }
+    )
+    lifecycle = metadata.get("lifecycle_status")
+    if lifecycle == "rejected":
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=bool(metadata.get("metrics")),
+            integration="blocked until the registered artifact is repaired",
+            limitations=[f"Registered suitability snapshot {model_id.metadata_id} is rejected."],
+            details={"registry": registry_info},
+        )
+        return status, registry_info
+    if lifecycle not in {"experimental", "candidate", "approved"}:
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=bool(metadata.get("metrics")),
+            integration="blocked until the registered artifact is repaired",
+            limitations=[f"registered suitability snapshot has invalid lifecycle status {lifecycle!r}"],
+            details={"registry": registry_info},
+        )
+        return status, registry_info
+
+    expected_sha = (metadata.get("artifact") or {}).get("sha256")
+    loadable = False
+    try:
+        loadable = bool(expected_sha) and storage.verify_model_sha256(version, expected_sha)
+    except ArtifactStorageError as error:
+        registry_info["storage_error"] = str(error)
+    registry_info["artifact_provisioned"] = artifact_available
+    registry_info["artifact_loadable"] = loadable
+    registry_info["fingerprint_verified"] = "verified" if loadable else "failed: checksum invalid or storage error"
+
+    rows_fitted = registry_info["rows_fitted"]
+    jobs_in_training = registry_info["jobs_in_training"]
+    if loadable:
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features, experimental snapshot)",
+            state=CapabilityState.EXPERIMENTAL,
+            trained=True,
+            evaluated=bool(metadata.get("metrics")),
+            integration="job-scoped on-demand predictions (Tigris)",
+            limitations=[
+                (
+                    f"Model {registry_info.get('version')} was trained on {rows_fitted} "
+                    f"pairs across {jobs_in_training} job groups. These are the counts "
+                    f"frozen at training time, not the current dataset "
+                    f"(see dataset.eligible_pairs / dataset.eligible_jobs)."
+                )
+                if rows_fitted is not None and jobs_in_training is not None
+                else (
+                    "The training snapshot size of the deployed model version is not "
+                    "recorded; current eligible dataset size is available under dataset."
+                ),
+                "Probabilities are uncalibrated.",
+                "Requires human review; never a hiring decision.",
+            ],
+            details={"registry": registry_info},
+        )
+    else:
+        status = CapabilityStatus(
+            key=suitability.CAPABILITY_KEY,
+            name="Suitability Prediction",
+            purpose="Estimate whether an assigned candidate suits a job.",
+            method="RandomForestClassifier (12 frozen features)",
+            state=CapabilityState.UNAVAILABLE_INTEGRITY,
+            trained=False,
+            evaluated=bool(metadata.get("metrics")),
+            integration="blocked until the registered artifact passes checksum verification",
+            limitations=[
+                f"Registered suitability artifact for {model_id.metadata_id} failed checksum verification in Tigris."
+            ],
+            details={"registry": registry_info},
+        )
+    return status, registry_info
+
+
 def _dataset_availability(
     session: Session, workspace_id: Any, registry_root: Path | None
 ) -> dict[str, Any]:
@@ -197,7 +408,7 @@ def _dataset_availability(
 
     dataset = build_training_dataset(session, workspace_id=workspace_id)
     fingerprint = dataset_fingerprint(dataset)
-    eligible_pairs = int(len(dataset.target))
+    eligible_pairs = len(dataset.target)
     eligible_jobs = int(dataset.job_group.nunique())
     eligible_job_ids = sorted(str(value) for value in dataset.job_group.unique())
     distribution = {
