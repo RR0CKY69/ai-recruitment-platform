@@ -9,16 +9,16 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from ml_project.config import get_database_url
+from ml_project.config import get_database_url, normalize_database_url
 from ml_project.models import Base
 
 
 def create_database_engine(url: str | None = None) -> Engine:
-    """Create a database engine."""
+    """Create a database engine, normalizing the driver when a URL is supplied."""
     if url is None:
         return get_default_engine()
 
-    return create_engine(url, pool_pre_ping=True)
+    return create_engine(normalize_database_url(url), pool_pre_ping=True)
 
 
 @lru_cache(maxsize=1)

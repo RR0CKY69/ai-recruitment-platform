@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
+from sqlalchemy.engine import make_url
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -103,7 +104,7 @@ def get_app_environment() -> str:
 
 
 def get_database_url() -> str:
-    """Return the configured database URL."""
+    """Return the configured database URL, normalized to an installed driver."""
     load_dotenv(PROJECT_ROOT / ".env")
     database_url = os.getenv("DATABASE_URL")
 
@@ -112,7 +113,37 @@ def get_database_url() -> str:
             "DATABASE_URL is not set. Copy .env.example to .env and configure PostgreSQL."
         )
 
-    return database_url
+    return normalize_database_url(database_url)
+
+
+#: PostgreSQL driver aliases that SQLAlchemy would otherwise resolve to
+#: psycopg2, which this project does not install. Only psycopg 3 is supported.
+_POSTGRES_DRIVER_ALIASES = frozenset(
+    {"postgres", "postgresql", "postgresql+psycopg2", "postgresql+psycopg"}
+)
+PSYCOPG3_DRIVER = "postgresql+psycopg"
+
+
+def normalize_database_url(url: str) -> str:
+    """Return ``url`` with any PostgreSQL form mapped to ``postgresql+psycopg``.
+
+    Accepts ``postgresql://``, ``postgres://``, ``postgresql+psycopg2://`` and
+    ``postgresql+psycopg://``. Non-PostgreSQL URLs (e.g. SQLite) are returned
+    unchanged. Credentials, query parameters (SSL, ``channel_binding``…), host,
+    port, and database name are preserved exactly.
+
+    This is the single normalization point for the application; Alembic's
+    environment and every engine construction path rely on it so the driver
+    cannot diverge between modules.
+    """
+    if not url or not isinstance(url, str):
+        return url
+
+    parsed = make_url(url)
+    if parsed.drivername not in _POSTGRES_DRIVER_ALIASES:
+        return url
+
+    return parsed.set(drivername=PSYCOPG3_DRIVER).render_as_string(hide_password=False)
 
 
 @lru_cache(maxsize=1)

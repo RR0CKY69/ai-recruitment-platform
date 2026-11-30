@@ -4,7 +4,6 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
-from sqlalchemy.engine import make_url
 
 from ml_project.config import get_database_url
 from ml_project.models import Base
@@ -14,15 +13,14 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-url = make_url(get_database_url())
-
-# Normalize PostgreSQL URLs to the installed psycopg 3 driver.
-if url.drivername in ("postgresql", "postgresql+psycopg2"):
-    url = url.set(drivername="postgresql+psycopg")
+# get_database_url() normalizes PostgreSQL URLs to the installed psycopg 3
+# driver (see ml_project.config.normalize_database_url), so Alembic and the
+# application engine always agree on the driver.
+url = get_database_url()
 
 config.set_main_option(
     "sqlalchemy.url",
-    url.render_as_string(hide_password=False).replace("%", "%%"),
+    url.replace("%", "%%"),
 )
 
 target_metadata = Base.metadata

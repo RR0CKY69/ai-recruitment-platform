@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,6 +31,7 @@ from typing import Any
 
 import joblib
 
+from ml_project.config import PROJECT_ROOT
 from ml_project.feature_extraction import FEATURE_COLUMNS, TrainingDataset
 from ml_project.training_harness import (
     MODEL_FACTORIES,
@@ -38,6 +40,33 @@ from ml_project.training_harness import (
 )
 
 REGISTRY_DIR = Path("models") / "registry"
+
+#: Environment variable that overrides the registry location (absolute or
+#: project-relative). Used to point training, inference, and readiness checks at
+#: the same directory without editing code.
+REGISTRY_ROOT_ENV = "ML_MODEL_REGISTRY_DIR"
+
+
+def default_registry_root() -> Path:
+    """Return the absolute default registry root, independent of the CWD.
+
+    Resolution order:
+    1. ``ML_MODEL_REGISTRY_DIR`` if set (``~`` expanded; relative values are
+       resolved against the project root, never the process CWD).
+    2. ``PROJECT_ROOT / models / registry``.
+
+    The previous behaviour (``Path("models") / "registry"``) resolved against
+    the process working directory, so starting the API from another directory
+    made an existing registry appear missing. Resolving via the authoritative
+    project root removes that CWD dependency.
+    """
+    override = os.environ.get(REGISTRY_ROOT_ENV, "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if not candidate.is_absolute():
+            candidate = PROJECT_ROOT / candidate
+        return candidate
+    return PROJECT_ROOT / REGISTRY_DIR
 METADATA_SUBDIR = "metadata"
 ARTIFACT_SUBDIR = "artifacts"
 
@@ -95,7 +124,7 @@ class ModelRegistry:
     """Filesystem-backed registry: JSON metadata + joblib artifacts."""
 
     def __init__(self, root: Path | None = None) -> None:
-        self.root = root or REGISTRY_DIR
+        self.root = Path(root) if root is not None else default_registry_root()
         self.metadata_dir = self.root / METADATA_SUBDIR
         self.artifact_dir = self.root / ARTIFACT_SUBDIR
 
