@@ -42,6 +42,7 @@ test('keeps navigation links accessible and groups them by workflow', () => {
   expect(collapsedLink).toHaveAttribute('title', 'AI Matching')
   expect(container.querySelector('aside')).toHaveClass('app-sidebar')
   expect(container.querySelector('nav')).toHaveClass('app-sidebar-nav')
+  expect(screen.queryByRole('link', { name: 'ML Models' })).not.toBeInTheDocument()
 })
 
 test('keeps workspace switching in the sidebar', async () => {

@@ -16,7 +16,6 @@ import BooleanSearchPage from './pages/BooleanSearchPage'
 import SettingsPage from './pages/SettingsPage'
 import PipelinePage from './pages/PipelinePage'
 import WorkspaceTeamPage from './pages/WorkspaceTeamPage'
-import MLModelsPage from './pages/MLModelsPage'
 
 export default function App() {
   return (
@@ -39,7 +38,7 @@ export default function App() {
             <Route path="/evaluations" element={<EvaluationsPage />} />
             <Route path="/settings" element={<SettingsPage />} />
             <Route path="/pipeline" element={<PipelinePage />} />
-            <Route path="/ml-models" element={<MLModelsPage />} />
+            <Route path="/ml-models" element={<Navigate to="/matching" replace />} />
             <Route path="/workspace-team" element={<WorkspaceTeamPage />} />
           </Route>
         </Routes>
