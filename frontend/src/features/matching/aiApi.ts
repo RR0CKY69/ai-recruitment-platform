@@ -336,3 +336,23 @@ export const fetchSegmentation = (workspaceId: string) =>
   apiClient
     .get<SegmentationResult>('/matching/segmentation', { params: { workspace_id: workspaceId } })
     .then(r => r.data)
+
+export interface RetrainResponse {
+  model_version_id: string
+  dataset_fingerprint: string
+  lifecycle_status: string
+  artifact_sha256: string | null
+  eligibility: {
+    eligible: boolean
+    pairs: number
+    job_groups: number
+    relevance_levels: number[]
+    minimums: { pairs: number; job_groups: number; relevance_levels: number }
+    blockers: string[]
+  }
+}
+
+export const retrainSuitability = (workspaceId: string) =>
+  apiClient
+    .post<RetrainResponse>('/matching/retrain', { workspace_id: workspaceId })
+    .then(r => r.data)

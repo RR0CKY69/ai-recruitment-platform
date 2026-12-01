@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session, selectinload
 from ml_project.api.dependencies import (
     get_api_session,
     get_current_user,
+    require_workspace_admin,
     require_workspace_membership,
 )
 from ml_project.api.schemas import (
@@ -22,8 +23,11 @@ from ml_project.api.schemas import (
     MatchScoreBucketResponse,
     MatchScoreDistributionResponse,
     MatchScoreMetricDistributionResponse,
+    RetrainRequest,
+    RetrainResponse,
 )
 from ml_project.audit import record_audit_event
+from ml_project.capabilities.retraining import RetrainingNotEligible, retrain_suitability
 from ml_project.matching import match_candidates
 from ml_project.matching_signals import assess_candidate, combined_score
 from ml_project.models import (
@@ -327,3 +331,33 @@ def get_match_score_distribution(
             "0–100 scale (cosine similarity × 100)",
         ),
     )
+
+
+@router.post("/retrain", response_model=RetrainResponse, status_code=status.HTTP_200_OK)
+def retrain_suitability_endpoint(
+    payload: RetrainRequest,
+    session: Annotated[Session, Depends(get_api_session)],
+    user: Annotated[User, Depends(get_current_user)],
+) -> RetrainResponse:
+    """Operator-initiated suitability retraining.
+
+    Fits and registers a NEW experimental snapshot using the current eligible
+    dataset. Prior snapshots are never overwritten, so a failed run cannot
+    replace the last successful model. This does not promote a model to
+    production serving, does not change the production serving model, and does
+    not write to production database records.
+    """
+    require_workspace_admin(session, user, payload.workspace_id)
+    try:
+        result = retrain_suitability(session, workspace_id=payload.workspace_id)
+    except RetrainingNotEligible as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "capability": "suitability",
+                "state": "blocked_insufficient_data",
+                "reason": str(error),
+                "blockers": error.blockers,
+            },
+        ) from error
+    return RetrainResponse(**result)

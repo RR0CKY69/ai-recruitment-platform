@@ -4,11 +4,14 @@ function percent(value: number) {
   return `${Math.round(value)}%`
 }
 
-export default function SuitabilityPanel({ data }: { data: SuitabilityResponse }) {
+export default function SuitabilityPanel({ data, jobTitle }: { data: SuitabilityResponse; jobTitle?: string | null }) {
   return (
     <section className="mt-4 rounded-xl border border-slate-800 p-3" aria-label="Suitability predictions">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-semibold text-slate-100">Experimental suitability predictions</h3>
+        <div>
+          <h3 className="text-sm font-semibold text-slate-100">Experimental suitability predictions</h3>
+          {jobTitle && <p className="mt-1 text-xs text-slate-400">Job being evaluated: {jobTitle}</p>}
+        </div>
         <span className="text-xs text-slate-400">
           {data.model_version_id} · lifecycle: {data.lifecycle_status}
         </span>
@@ -31,15 +34,7 @@ export default function SuitabilityPanel({ data }: { data: SuitabilityResponse }
             </thead>
             <tbody>
               {data.predictions.map(prediction => {
-                const signals = prediction.signals ?? {
-                  matched_skills: [],
-                  missing_skills: [],
-                  skill_coverage_percent: 0,
-                  experience_gap: null,
-                  experience_unknown: true,
-                  tfidf_similarity: 0,
-                  location_compatibility: 'Unknown',
-                }
+                const signals = prediction.signals
                 return (
                   <tr key={prediction.candidate_id}>
                     <td className="min-w-0 align-top">

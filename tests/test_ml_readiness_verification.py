@@ -22,9 +22,9 @@ from sqlalchemy.pool import StaticPool
 from ml_project.capabilities import ranking, suitability, time_to_hire
 from ml_project.capabilities.catalog import _dataset_availability, build_catalog
 from ml_project.capabilities.retraining import (
+    MIN_RELEVANCE_LEVELS,
     MIN_TRAINING_JOB_GROUPS,
     MIN_TRAINING_PAIRS,
-    MIN_RELEVANCE_LEVELS,
     RetrainingNotEligible,
     retrain_suitability,
     training_eligibility,
@@ -147,7 +147,9 @@ def test_retraining_availability_mirrors_actual_gate_below_30_jobs(db, tmp_path)
     assert info["retraining"]["is_automatic"] is False
 
     # And a run really can start (it is the same gate, not a UI-only bypass).
-    result = retrain_suitability(db, registry_root=tmp_path / "registry")
+    result = retrain_suitability(
+        db, workspace_id=workspace.id, registry_root=tmp_path / "registry"
+    )
     assert result["eligibility"]["job_groups"] == 9
     assert result["eligibility"]["eligible"] is True
 
@@ -165,7 +167,9 @@ def test_availability_is_false_exactly_when_gate_blocks(db, tmp_path):
     assert info["retraining"]["available"] is False
     assert info["retraining"]["blockers"] == eligibility["blockers"]
     with pytest.raises(RetrainingNotEligible):
-        retrain_suitability(db, registry_root=tmp_path / "registry")
+        retrain_suitability(
+            db, workspace_id=workspace.id, registry_root=tmp_path / "registry"
+        )
 
 
 def test_catalog_suitability_status_does_not_claim_a_30_job_requirement(db, tmp_path):
@@ -281,7 +285,7 @@ PANEL_KEYS = {
 
 
 def test_dataset_payload_matches_the_frontend_panel_contract(db, tmp_path):
-    reviewer, workspace = _seeded_workspace(db, jobs=9)
+    _reviewer, workspace = _seeded_workspace(db, jobs=9)
     info = _dataset_availability(db, workspace.id, tmp_path / "registry")
 
     for section, keys in PANEL_KEYS.items():

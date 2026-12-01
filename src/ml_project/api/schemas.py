@@ -877,6 +877,18 @@ class SegmentationResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class RetrainRequest(BaseModel):
+    workspace_id: UUID
+
+
+class RetrainResponse(BaseModel):
+    model_version_id: str
+    dataset_fingerprint: str
+    lifecycle_status: str
+    artifact_sha256: str | None = None
+    eligibility: dict[str, Any]
+
+
 # ---------------------------------------------------------------------------
 # Dashboard overview (workspace-scoped, read-only)
 # ---------------------------------------------------------------------------

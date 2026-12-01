@@ -8,9 +8,11 @@ function componentValue(entry: RankingResponse['entries'][number], key: string) 
 export default function RankingPanel({
   data,
   readiness,
+  jobTitle,
 }: {
   data: RankingResponse | null
   readiness: RankingReadiness | null
+  jobTitle?: string | null
 }) {
   const currentReadiness = data?.readiness ?? readiness
   const jobs = currentReadiness?.jobs ?? {}
@@ -18,9 +20,17 @@ export default function RankingPanel({
 
   return (
     <section className="mt-4 rounded-xl border border-slate-800 p-3" aria-label="Candidate ranking">
-      <h3 className="text-sm font-semibold text-slate-100">
-        Heuristic ordering of experimental suitability scores — not a trained ranker
-      </h3>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-100">
+            Heuristic ordering of experimental suitability scores — not a trained ranker
+          </h3>
+          {jobTitle && <p className="mt-1 text-xs text-slate-400">Job being evaluated: {jobTitle}</p>}
+        </div>
+        <span className="text-xs text-slate-400">
+          Experimental heuristic ordering · human review required
+        </span>
+      </div>
       <p className="mt-1 text-xs text-slate-400">
         Candidates are ordered by expected relevance from the experimental suitability model.
         This display does not change pipeline stages or shortlist decisions.

@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 
@@ -139,6 +139,25 @@ test('displays suitability model metrics', async () => {
   expect(screen.getAllByText('70').length).toBeGreaterThanOrEqual(1)
   expect(screen.getAllByText('18').length).toBeGreaterThanOrEqual(1)
 })
+
+test('does not display absent suitability metrics as zero', async () => {
+  const withoutSuitabilityMetrics = {
+    ...experiments,
+    experiments: experiments.experiments.map(experiment =>
+      experiment.capability === 'suitability' ? { ...experiment, metrics: {} } : experiment,
+    ),
+  }
+  vi.mocked(fetchModelExperiments).mockResolvedValue(withoutSuitabilityMetrics)
+  renderPage()
+
+  const modelVersion = await screen.findByText('suitability-rf__0.1.2-submission-20261130_221914')
+  const modelCard = modelVersion.closest('article')
+  expect(modelCard).not.toBeNull()
+  if (!modelCard) throw new Error('Suitability model card was not rendered.')
+  expect(within(modelCard).queryByText('Macro F1')).toBeNull()
+  expect(within(modelCard).queryByText('Balanced Accuracy')).toBeNull()
+})
+
 test('displays ranking model algorithms and metrics', async () => {
   renderPage()
   expect(await screen.findAllByText(/RandomForestClassifier/)).toHaveLength(2)

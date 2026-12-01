@@ -348,7 +348,7 @@ function MatchingWorkspace({ wsId }: { wsId: string | undefined }) {
           )}
 
           {wsId && (
-            <AIMatchingCenter wsId={wsId} jobId={jobId} />
+            <AIMatchingCenter key={`${wsId}:${jobId}`} wsId={wsId} jobId={jobId} job={selectedJob} />
           )}
         </div>
       </main>

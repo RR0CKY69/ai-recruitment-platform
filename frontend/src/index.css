@@ -2898,3 +2898,101 @@ button, input, select, textarea { font: inherit; }
   font-size: var(--font-size-small);
 }
 }
+
+/* ------------------------------------------------------------------ */
+/* Model output cards (AI Matching Center)                            */
+/* ------------------------------------------------------------------ */
+.output-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 0.75rem);
+  border: 1px solid var(--panel-border, #334155);
+  border-radius: var(--radius, 0.75rem);
+  background: var(--panel-bg, #0f172a);
+  margin: var(--space-4, 1rem) 0;
+  overflow: hidden;
+}
+.output-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2, 0.5rem);
+  padding: var(--space-4, 1rem);
+  border-bottom: 1px solid var(--panel-border, #334155);
+}
+.output-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1, 0.25rem);
+}
+.output-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1, 0.25rem);
+  font-size: var(--font-size-small, 0.75rem);
+  font-weight: var(--font-weight-semibold, 600);
+  letter-spacing: var(--tracking-wider, 0.05em);
+  text-transform: uppercase;
+  padding: 0.15rem 0.5rem;
+  border-radius: 9999px;
+  color: var(--text, #e2e8f0);
+  background: var(--secondary-bg, #1e293b);
+  border: 1px solid var(--panel-border, #334155);
+  width: fit-content;
+}
+.output-card-title {
+  margin: 0;
+  font-size: var(--font-size-h4, 1rem);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--text, #f1f5f9);
+}
+.output-card-description {
+  margin: 0;
+  font-size: var(--font-size-small, 0.75rem);
+  color: var(--muted, #94a3b8);
+  line-height: 1.5;
+}
+.output-card-run-at {
+  margin: 0;
+  font-size: 0.6875rem;
+  color: var(--muted, #94a3b8);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+.output-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2, 0.5rem);
+  padding: var(--space-3, 0.75rem) var(--space-4, 1rem);
+  border-top: 1px solid var(--panel-border, #334155);
+  align-items: center;
+}
+.output-card-body {
+  padding: var(--space-4, 1rem);
+}
+.output-run-button,
+.output-toggle-button {
+  font-size: var(--font-size-small, 0.75rem);
+  padding: 0.35rem 0.75rem;
+  border-radius: var(--radius, 0.5rem);
+  border: 1px solid var(--panel-border, #334155);
+  background: transparent;
+  color: var(--text, #f1f5f9);
+  cursor: pointer;
+}
+.output-run-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.output-toggle-button:hover {
+  background: var(--secondary-bg, #1e293b);
+}
+@media (max-width: 640px) {
+  .output-card-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .output-run-button,
+  .output-toggle-button {
+    width: 100%;
+    text-align: center;
+  }
+}

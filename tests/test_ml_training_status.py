@@ -20,12 +20,12 @@ import json
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from ml_project.capabilities import suitability
-from ml_project.capabilities.catalog import build_catalog, _dataset_availability
+from ml_project.capabilities.catalog import _dataset_availability, build_catalog
 from ml_project.capabilities.retraining import (
     MIN_TRAINING_JOB_GROUPS,
     MIN_TRAINING_PAIRS,
@@ -49,7 +49,6 @@ from ml_project.models import (
     WorkspaceMember,
 )
 from ml_project.training_harness import dataset_fingerprint
-
 
 # ---------------------------------------------------------------------------
 # Fixtures / builders
@@ -165,6 +164,8 @@ def _snapshot(
     db: Session, root: Path, dataset=None, version: str | None = None
 ) -> ModelRegistry:
     dataset = dataset if dataset is not None else build_training_dataset(db)
+    workspace_ids = db.scalars(select(Workspace.id).limit(2)).all()
+    workspace_id = workspace_ids[0] if len(workspace_ids) == 1 else None
     registry = ModelRegistry(root=root)
     create_experimental_snapshot(
         registry,
@@ -173,6 +174,7 @@ def _snapshot(
         algorithm="random_forest",
         seed=42,
         experiment_id="test_snapshot",
+        workspace_id=str(workspace_id) if workspace_id is not None else None,
         hyperparameters={"n_estimators": 10, "n_jobs": 1},
         macro_f1=0.5,
         balanced_accuracy=0.5,
@@ -307,7 +309,7 @@ def test_workspace_isolation_is_preserved(db):
 
 def test_removed_assignment_leaves_dataset_but_keeps_profile(db):
     """Removal drops the pair from the job dataset without deleting anything."""
-    reviewer, workspace = _seeded_workspace(db)
+    _reviewer, workspace = _seeded_workspace(db)
     before_pairs, before_jobs, _ = _facts(db, workspace)
     association = db.scalar(select(JobCandidate).where(JobCandidate.workspace_id == workspace.id))
     candidate_id = association.candidate_id
@@ -407,6 +409,62 @@ def test_catalog_dataset_section_reports_current_backend_state(db, tmp_path):
     assert catalog["registry"]["dataset"]["third_party_hardcoded_counts"] is False
 
 
+def test_training_snapshot_metadata_is_workspace_scoped(db, tmp_path):
+    _reviewer_a, workspace_a = _seeded_workspace(db, slug="scope-a")
+    _reviewer_b, workspace_b = _seeded_workspace(db, slug="scope-b", jobs=3)
+    dataset_a = build_training_dataset(db, workspace_id=workspace_a.id)
+    registry_root = tmp_path / "registry"
+    create_experimental_snapshot(
+        ModelRegistry(root=registry_root),
+        ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION),
+        dataset_a,
+        algorithm="random_forest",
+        seed=42,
+        experiment_id="scope-a-training",
+        workspace_id=str(workspace_a.id),
+        hyperparameters={"n_estimators": 10, "n_jobs": 1},
+        macro_f1=0.5,
+        balanced_accuracy=0.5,
+    )
+
+    data_a = _dataset_availability(db, workspace_a.id, registry_root)
+    data_b = _dataset_availability(db, workspace_b.id, registry_root)
+    assert data_a["last_successful_training"]["experiment_id"] == "scope-a-training"
+    assert data_b["last_successful_training"] is None
+    assert data_b["has_successful_training"] is False
+
+
+def test_retraining_uses_only_the_requested_workspace(db, tmp_path):
+    _reviewer, workspace = _seeded_workspace(db, slug="retrain-scope")
+    _seeded_workspace(db, slug="retrain-other", jobs=4)
+    expected_pairs, expected_jobs, expected_fingerprint = _facts(db, workspace)
+    before_counts = (
+        db.scalar(select(func.count()).select_from(JobCandidate)),
+        db.scalar(select(func.count()).select_from(EvaluationLabel)),
+    )
+
+    result = retrain_suitability(
+        db,
+        workspace_id=workspace.id,
+        registry_root=tmp_path / "registry",
+        reports_dir=tmp_path / "reports",
+    )
+
+    model_id = ModelVersionID(
+        suitability.MODEL_NAME, result["model_version_id"].split("__")[1]
+    )
+    metadata = ModelRegistry(tmp_path / "registry").get_model_metadata(model_id)
+    after_counts = (
+        db.scalar(select(func.count()).select_from(JobCandidate)),
+        db.scalar(select(func.count()).select_from(EvaluationLabel)),
+    )
+    assert result["eligibility"]["pairs"] == expected_pairs
+    assert result["eligibility"]["job_groups"] == expected_jobs
+    assert result["dataset_fingerprint"] == expected_fingerprint
+    assert metadata["extra"]["workspace_id"] == str(workspace.id)
+    assert after_counts == before_counts
+
+
 def test_retraining_gate_still_requires_eligible_data(db):
     reviewer, workspace = _make_workspace(db, "gate")
     job = _add_eligible_job(db, workspace, reviewer, index=0)
@@ -446,6 +504,7 @@ def test_successful_retrain_registers_new_version_with_new_counts(db, tmp_path):
 
     result = retrain_suitability(
         db,
+        workspace_id=workspace.id,
         registry_root=registry_root,
         experiment_id="retrain_test",
         reports_dir=tmp_path / "reports",
@@ -476,7 +535,7 @@ def test_successful_retrain_registers_new_version_with_new_counts(db, tmp_path):
 
 
 def test_failed_retrain_preserves_previous_successful_model(db, tmp_path, monkeypatch):
-    _reviewer, workspace = _seeded_workspace(db)
+    _reviewer, _workspace = _seeded_workspace(db)
     registry_root = tmp_path / "registry"
     registry = _snapshot(db, registry_root)
     active_id = ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION)
@@ -511,7 +570,7 @@ def test_ineligible_retrain_run_does_not_register_anything(db, tmp_path):
 
 
 def test_rejected_snapshot_is_never_reported_as_last_successful(db, tmp_path):
-    _reviewer, workspace = _seeded_workspace(db)
+    _reviewer, _workspace = _seeded_workspace(db)
     registry_root = tmp_path / "registry"
     registry = _snapshot(db, registry_root)
     active_id = ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION)
@@ -521,7 +580,7 @@ def test_rejected_snapshot_is_never_reported_as_last_successful(db, tmp_path):
 
 
 def test_snapshot_with_corrupted_artifact_is_not_reported(db, tmp_path):
-    _reviewer, workspace = _seeded_workspace(db)
+    _reviewer, _workspace = _seeded_workspace(db)
     registry_root = tmp_path / "registry"
     registry = _snapshot(db, registry_root)
     active_id = ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION)

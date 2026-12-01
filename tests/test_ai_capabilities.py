@@ -34,6 +34,11 @@ from ml_project.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def local_artifact_storage(monkeypatch):
+    monkeypatch.setenv("ML_ARTIFACT_STORAGE_BACKEND", "local")
+
+
 @pytest.fixture
 def db():
     engine = create_engine(
@@ -131,6 +136,7 @@ def seeded(db):
 
 def _registry_with_snapshot(db, root: Path) -> ModelRegistry:
     dataset = build_training_dataset(db)
+    workspace_id = db.scalar(select(Workspace.id))
     registry = ModelRegistry(root=root)
     create_experimental_snapshot(
         registry,
@@ -139,6 +145,7 @@ def _registry_with_snapshot(db, root: Path) -> ModelRegistry:
         algorithm="random_forest",
         seed=42,
         experiment_id="test_corrected",
+        workspace_id=str(workspace_id),
         hyperparameters={"n_estimators": 20, "n_jobs": 1},
         macro_f1=0.5,
         balanced_accuracy=0.5,

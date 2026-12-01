@@ -36,6 +36,7 @@ def ai_client(monkeypatch, tmp_path):
     monkeypatch.setenv("JWT_ACCESS_TOKEN_MINUTES", "15")
     monkeypatch.setenv("JWT_ISSUER", "test-ai-matching")
     monkeypatch.setenv("JWT_AUDIENCE", "test-ai-clients")
+    monkeypatch.setenv("ML_ARTIFACT_STORAGE_BACKEND", "local")
     monkeypatch.setattr("ml_project.config.load_dotenv", lambda *_args, **_kwargs: None)
 
     import ml_project.model_registry as registry_module
@@ -144,9 +145,9 @@ def _login(client, email):
     ]
 
 
-def _register_snapshot(factory, registry_root):
+def _register_snapshot(factory, registry_root, workspace_id):
     with factory() as session:
-        dataset = build_training_dataset(session)
+        dataset = build_training_dataset(session, workspace_id=workspace_id)
     registry = ModelRegistry(root=registry_root)
     create_experimental_snapshot(
         registry,
@@ -155,6 +156,7 @@ def _register_snapshot(factory, registry_root):
         algorithm="random_forest",
         seed=42,
         experiment_id="test",
+        workspace_id=str(workspace_id),
         hyperparameters={"n_estimators": 20, "n_jobs": 1},
         macro_f1=0.5,
         balanced_accuracy=0.5,
@@ -207,7 +209,7 @@ def test_capabilities_endpoint_reports_honest_states(ai_client):
 def test_suitability_endpoint_predicts_without_database_writes(ai_client):
     client, factory, registry_root = ai_client
     ws_id, email, jobs, _outsider = _seed(factory)
-    _register_snapshot(factory, registry_root)
+    _register_snapshot(factory, registry_root, ws_id)
     token = _login(client, email)
 
     with factory() as session:
@@ -260,7 +262,7 @@ def test_segmentation_endpoint_blocks_small_workspaces(ai_client):
 def test_ranking_endpoint_orders_experimental_scores(ai_client):
     client, factory, registry_root = ai_client
     ws_id, email, jobs, _outsider = _seed(factory)
-    _register_snapshot(factory, registry_root)
+    _register_snapshot(factory, registry_root, ws_id)
     token = _login(client, email)
     response = client.post(
         "/matching/ranking",
@@ -316,6 +318,74 @@ def test_ranking_readiness_passes_workspace_scope_to_dataset_builder(ai_client, 
     )
     assert response.status_code == 200
     assert observed["workspace_id"] == ws_id
+
+
+def test_retrain_endpoint_is_admin_only_and_passes_workspace_scope(ai_client, monkeypatch):
+    client, factory, _root = ai_client
+    workspace_id, email, _jobs, _outsider = _seed(factory)
+    token = _login(client, email)
+    observed = {}
+
+    def retrain(_session, *, workspace_id):
+        observed["workspace_id"] = workspace_id
+        return {
+            "model_version_id": "suitability-rf__0.1.2-exp",
+            "dataset_fingerprint": "workspace-fingerprint",
+            "lifecycle_status": "experimental",
+            "artifact_sha256": None,
+            "eligibility": {
+                "eligible": True,
+                "pairs": 18,
+                "job_groups": 3,
+                "relevance_levels": [0, 1, 2],
+                "minimums": {"pairs": 10, "job_groups": 2, "relevance_levels": 2},
+                "blockers": [],
+            },
+        }
+
+    monkeypatch.setattr("ml_project.api.routers.matching.retrain_suitability", retrain)
+    response = client.post(
+        "/matching/retrain",
+        json={"workspace_id": str(workspace_id)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert observed["workspace_id"] == workspace_id
+    assert response.json()["model_version_id"] == "suitability-rf__0.1.2-exp"
+
+
+def test_retrain_endpoint_rejects_recruiters(ai_client, monkeypatch):
+    client, factory, _root = ai_client
+    workspace_id, _email, _jobs, _outsider = _seed(factory)
+    with factory.begin() as session:
+        recruiter = User(
+            email="recruiter@example.test",
+            password_hash=hash_password(TEST_PASSWORD),
+            full_name="Recruiter",
+            is_active=True,
+        )
+        session.add(recruiter)
+        session.flush()
+        session.add(
+            WorkspaceMember(
+                user_id=recruiter.id, workspace_id=workspace_id, role="RECRUITER"
+            )
+        )
+    token = _login(client, "recruiter@example.test")
+    monkeypatch.setattr(
+        "ml_project.api.routers.matching.retrain_suitability",
+        lambda *_args, **_kwargs: pytest.fail("unauthorized retraining was invoked"),
+    )
+
+    response = client.post(
+        "/matching/retrain",
+        json={"workspace_id": str(workspace_id)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+    assert response.status_code == 403
+    assert "administrator" in response.json()["detail"].lower()
 
 
 def test_workspace_isolation_for_ai_capabilities(ai_client):

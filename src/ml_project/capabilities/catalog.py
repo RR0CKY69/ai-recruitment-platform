@@ -417,7 +417,7 @@ def _dataset_availability(
     }
     eligibility = training_eligibility(dataset)
 
-    snapshot = latest_successful_snapshot(registry_root)
+    snapshot = latest_successful_snapshot(registry_root, workspace_id=workspace_id)
     snapshot_rows = snapshot.get("rows_fitted") if snapshot else None
     snapshot_jobs = snapshot.get("jobs_in_training") if snapshot else None
     pending_pairs = (

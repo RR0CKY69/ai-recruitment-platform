@@ -360,6 +360,7 @@ def create_experimental_snapshot(
     algorithm: str,
     seed: int,
     experiment_id: str | None,
+    workspace_id: str | None = None,
     feature_columns: list[str] | None = None,
     hyperparameters: dict[str, Any] | None = None,
     validation_strategy: str = "GroupKFold grouped by job UUID (5 folds)",
@@ -424,6 +425,7 @@ def create_experimental_snapshot(
             "rows_fitted": len(dataset.target),
             "jobs_in_training": int(dataset.job_group.nunique()),
             "independent_validation": False,
+            **({"workspace_id": workspace_id} if workspace_id is not None else {}),
         },
     )
     return metadata

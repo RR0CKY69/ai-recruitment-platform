@@ -52,7 +52,7 @@ class RetrainingNotEligible(RuntimeError):
 
 def training_eligibility(dataset: TrainingDataset) -> dict[str, Any]:
     """Describe whether the current eligible dataset can be trained on."""
-    pairs = int(len(dataset.target))
+    pairs = len(dataset.target)
     job_groups = int(dataset.job_group.nunique())
     relevance_levels = sorted({int(value) for value in dataset.target})
     blockers: list[str] = []
@@ -108,6 +108,7 @@ def next_version(registry: ModelRegistry, model_name: str = suitability.MODEL_NA
 def retrain_suitability(
     session: Session,
     *,
+    workspace_id: Any | None = None,
     registry_root: Path | None = None,
     experiment_id: str | None = None,
     seed: int = 42,
@@ -115,7 +116,7 @@ def retrain_suitability(
     version: str | None = None,
 ) -> dict[str, Any]:
     """Fit and register a new experimental snapshot, preserving prior ones."""
-    dataset = build_training_dataset(session)
+    dataset = build_training_dataset(session, workspace_id=workspace_id)
     eligibility = training_eligibility(dataset)
     if not eligibility["eligible"]:
         raise RetrainingNotEligible(eligibility["blockers"])
@@ -143,6 +144,7 @@ def retrain_suitability(
         algorithm="random_forest",
         seed=seed,
         experiment_id=run_id,
+        workspace_id=str(workspace_id) if workspace_id is not None else None,
         hyperparameters={"n_estimators": 200, "n_jobs": 1, "random_state": seed},
         macro_f1=aggregate["macro_f1"]["mean"],
         balanced_accuracy=aggregate["balanced_accuracy"]["mean"],
@@ -167,7 +169,10 @@ def retrain_suitability(
 
 
 def latest_successful_snapshot(
-    registry_root: Path | None = None, model_name: str = suitability.MODEL_NAME
+    registry_root: Path | None = None,
+    model_name: str = suitability.MODEL_NAME,
+    *,
+    workspace_id: Any | None = None,
 ) -> dict[str, Any] | None:
     """Return the newest *verified* non-rejected snapshot with training counts.
 
@@ -188,6 +193,10 @@ def latest_successful_snapshot(
         if record.get("model_name") == model_name
         and record.get("lifecycle_status") != "rejected"
         and (record.get("extra") or {}).get("rows_fitted") is not None
+        and (
+            workspace_id is None
+            or (record.get("extra") or {}).get("workspace_id") == str(workspace_id)
+        )
     ]
     verified: list[dict[str, Any]] = []
     for record in candidates:

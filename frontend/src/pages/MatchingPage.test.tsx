@@ -324,6 +324,15 @@ test('runs the experimental suitability check and shows uncalibrated predictions
         class_probabilities: { Suitable: 0.9 },
         expected_relevance: 1.9,
         max_probability: 0.9,
+        signals: {
+          matched_skills: ['Python'],
+          missing_skills: [],
+          skill_coverage_percent: 100,
+          experience_gap: 1,
+          experience_unknown: false,
+          tfidf_similarity: 0.8,
+          location_compatibility: 'Compatible',
+        },
       }],
       class_labels: { '0': 'Not suitable', '1': 'Partially suitable', '2': 'Suitable' },
       uncalibrated_probabilities: true,
@@ -492,7 +501,7 @@ test('renders the ranking panel when readiness loads successfully', async () => 
   })
   wrap()
   await screen.findByRole('combobox', { name: 'Job' })
-  expect(screen.getByText(/Training-data readiness/i)).toBeInTheDocument()
+  expect(await screen.findByText(/Training-data readiness/i)).toBeInTheDocument()
   expect(screen.getByText('Test readiness')).toBeInTheDocument()
   expect(screen.getByText('not met')).toBeInTheDocument()
   expect(screen.getByText(/Heuristic ordering of experimental suitability scores/i)).toBeInTheDocument()

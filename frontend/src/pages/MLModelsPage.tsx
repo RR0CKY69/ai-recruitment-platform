@@ -158,8 +158,12 @@ function ModelCard({ experiment }: { experiment: ModelExperiment }) {
         <div className="ml-models-metrics">
           {experiment.metrics && (
             <>
-              <MetricItem label="Macro F1" value={experiment.metrics.macro_f1 ?? 0} format="decimal" />
-              <MetricItem label="Balanced Accuracy" value={experiment.metrics.balanced_accuracy ?? 0} format="decimal" />
+              {experiment.metrics.macro_f1 != null && (
+                <MetricItem label="Macro F1" value={experiment.metrics.macro_f1} format="decimal" />
+              )}
+              {experiment.metrics.balanced_accuracy != null && (
+                <MetricItem label="Balanced Accuracy" value={experiment.metrics.balanced_accuracy} format="decimal" />
+              )}
             </>
           )}
           {experiment.dataset && (
