@@ -1453,13 +1453,13 @@ button, input, select, textarea { font: inherit; }
   gap: 0.25rem;
   margin: 0.65rem 0 0;
   padding-left: 1rem;
-  color: #fbbf24;
+  color: var(--muted-alt);
   font-size: 0.7rem;
   line-height: 1.35;
 }
 
 .matching-capability-action {
-  align-self: flex-start;
+  align-self: center;
   margin-top: auto;
   padding-block: 0.45rem;
   white-space: nowrap;
@@ -2353,14 +2353,14 @@ button, input, select, textarea { font: inherit; }
 .matching-capability-limitations {
   margin: 0.45rem 0 0;
   padding-left: 1rem;
-  color: #fbbf24;
+  color: var(--muted-alt);
   font-size: 0.64rem;
   overflow-wrap: anywhere;
 }
 
 .matching-capability-action {
   display: inline-flex;
-  align-self: flex-start;
+  align-self: center;
   max-width: 100%;
   overflow-wrap: anywhere;
   margin-top: 0.5rem;

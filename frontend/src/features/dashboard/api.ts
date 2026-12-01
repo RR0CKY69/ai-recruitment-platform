@@ -251,3 +251,31 @@ export const fetchDashboardOverview = (workspaceId: string) =>
   apiClient.get<DashboardOverview>('/dashboard/overview', {
     params: { workspace_id: workspaceId },
   }).then(response => response.data)
+
+export const fetchModelExperiments = (workspaceId: string) =>
+  apiClient.get<{
+    available: boolean
+    experiment_id: string | null
+    workspace_id: string
+    workspace_name: string
+    artifact_availability: string
+    experiments: Array<{
+      capability: string
+      name: string
+      status: string
+      lifecycle: string
+      deployed: boolean
+      algorithm: string
+      model_version: string | null
+      dataset: {
+        reviewed_pairs: number
+        job_groups: number
+        relevance_levels: number
+        fingerprint: string
+      }
+      metrics: Record<string, number>
+      notes: string[]
+    }>
+  }>('/matching/model-experiments', {
+    params: { workspace_id: workspaceId },
+  }).then(response => response.data)

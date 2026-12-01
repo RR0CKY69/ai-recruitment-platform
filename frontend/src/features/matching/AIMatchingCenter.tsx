@@ -1,7 +1,7 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Brain, Clock, Layers, ListOrdered, Scale } from 'lucide-react'
+import { Brain, BarChart3, Clock, Layers, ListOrdered, Scale, ShieldAlert, Users } from 'lucide-react'
 import {
   fetchCapabilities,
   fetchRankingReadiness,
@@ -151,6 +151,55 @@ export default function AIMatchingCenter({ wsId, jobId }: { wsId: string; jobId:
         </p>
       )}
 
+      {/* Training dataset availability card */}
+      {catalogQuery.data?.dataset && (
+        <section className="mt-6 rounded-xl border border-slate-800 bg-slate-900/50 p-4" aria-label="Training dataset availability">
+          <h2 className="text-sm font-semibold text-slate-100 mb-3">Training Dataset Availability</h2>
+          <div className="grid gap-4 md:grid-cols-4">
+            <div className="flex items-center gap-2">
+              <Users size={16} className="text-slate-400" />
+              <span className="text-sm text-slate-200" data-testid="eligible-jobs">{catalogQuery.data.dataset.current.eligible_jobs}</span>
+              <span className="text-sm text-slate-400">jobs</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Layers size={16} className="text-slate-400" />
+              <span className="text-sm text-slate-200" data-testid="eligible-pairs">{catalogQuery.data.dataset.current.eligible_pairs}</span>
+              <span className="text-sm text-slate-400">reviewed pairs</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <BarChart3 size={16} className="text-slate-400" />
+              <span className="text-sm text-slate-200" data-testid="last-training-jobs">{catalogQuery.data.dataset.last_successful_training.jobs_in_training}</span>
+              <span className="text-sm text-slate-400">jobs</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <BarChart3 size={16} className="text-slate-400" />
+              <span className="text-sm text-slate-200" data-testid="last-training-pairs">{catalogQuery.data.dataset.last_successful_training.rows_fitted}</span>
+              <span className="text-sm text-slate-400">pairs</span>
+            </div>
+          </div>
+          <div className="mt-3">
+            <button
+              type="button"
+              className="button-secondary matching-capability-action"
+              disabled={catalogQuery.data.dataset.retraining.available === false || ranking.isPending}
+              onClick={() => ranking.mutate()}
+            >
+              {ranking.isPending ? 'Training…' : 'Train model'}
+            </button>
+            {catalogQuery.data.dataset.retraining.blockers.length > 0 && (
+              <p className="mt-1 text-xs text-amber-200">
+                {catalogQuery.data.dataset.retraining.blockers.join(', ')}
+              </p>
+            )}
+            {catalogQuery.data.dataset.dataset_changed_since_last_training && (
+              <p className="mt-1 text-xs text-indigo-200">
+                New eligible data since last training
+              </p>
+            )}
+          </div>
+        </section>
+      )}
+
       {capabilities.length > 0 && (
         <div className="matching-capabilities-grid">
           {capabilities.map(capability => {
@@ -160,24 +209,12 @@ export default function AIMatchingCenter({ wsId, jobId }: { wsId: string; jobId:
               <article key={capability.key} className="matching-capability-card">
                 <div className="matching-capability-heading">
                   <div className="flex items-center gap-2">
-                    <Icon size={16} className="text-indigo-300" />
+                    <Icon size={16} className="text-slate-400" />
                     <h3 className="text-sm font-semibold text-slate-100">{capability.name}</h3>
                   </div>
                   <span className={`status-pill ${state.tone}`}>{state.label}</span>
                 </div>
                 <p className="matching-capability-purpose">{capability.purpose}</p>
-                <details className="matching-capability-details">
-                  <summary>Technical details</summary>
-                  <p>Method: {capability.method}</p>
-                  <p>Integration: {capability.integration}</p>
-                </details>
-                {capability.limitations.length > 0 && (
-                  <ul className="matching-capability-limitations">
-                    {capability.limitations.slice(0, 2).map(limitation => (
-                      <li key={limitation}>{limitation}</li>
-                    ))}
-                  </ul>
-                )}
                 {capability.key === 'semantic_matching' && semanticStatusQuery.data && (
                   <p className="matching-capability-readiness">
                     {semanticStatusQuery.data.model_weights_available
@@ -222,22 +259,40 @@ export default function AIMatchingCenter({ wsId, jobId }: { wsId: string; jobId:
                   </>
                 )}
                 {capability.key === 'segmentation' && (
-                  <button
-                    className="button-secondary matching-capability-action"
-                    disabled={segmentation.isPending}
-                    onClick={() => segmentation.mutate()}
-                  >
-                    {segmentation.isPending ? 'Clustering…' : 'Cluster workspace'}
-                  </button>
+                  <>
+                    <button
+                      className="button-secondary matching-capability-action"
+                      disabled={segmentation.isPending}
+                      onClick={() => segmentation.mutate()}
+                    >
+                      {segmentation.isPending ? 'Clustering…' : 'Cluster workspace'}
+                    </button>
+                  </>
+                )}
+                {capability.key === 'semantic_matching' && (
+                  <>
+                    <button
+                      className="button-secondary matching-capability-action"
+                      disabled={semanticComparison.isPending}
+                      onClick={() => semanticComparison.mutate()}
+                    >
+                      {semanticComparison.isPending ? 'Comparing…' : 'Compare semantic'}
+                    </button>
+                  </>
                 )}
               </article>
             )
           })}
         </div>
       )}
-
+      {capabilities.length > 0 && !catalogQuery.isLoading && !catalogQuery.isError && (
+        <div className="mt-4 text-center">
+          <p className="text-sm text-slate-400">
+            Select a job to view ML capability results.
+          </p>
+        </div>
+      )}
       {suitabilityCapability && <ModelCardPanel capability={suitabilityCapability} />}
-      {catalogQuery.data?.dataset && <DatasetTrainingPanel dataset={catalogQuery.data.dataset} />}
       {suitability.isError && (
         <p role="alert" className="mt-3 text-sm text-red-300">
           {detailMessage(suitability.error, 'Suitability predictions are unavailable.')}
@@ -287,7 +342,6 @@ export default function AIMatchingCenter({ wsId, jobId }: { wsId: string; jobId:
           )}
         </section>
       )}
-
       {segmentation.isError && (
         <p role="alert" className="mt-3 text-sm text-amber-200">
           {detailMessage(segmentation.error, 'Candidate segmentation is unavailable.')}
@@ -295,9 +349,7 @@ export default function AIMatchingCenter({ wsId, jobId }: { wsId: string; jobId:
       )}
       {segmentation.data && <SegmentationPanel data={segmentation.data} />}
       {semanticStatusQuery.isLoading && (
-        <p role="status" className="mt-3 text-sm text-slate-300">
-          Loading semantic matching readiness…
-        </p>
+        <p role="status" className="mt-3 text-sm text-slate-300">Loading semantic matching readiness…</p>
       )}
       {semanticStatusQuery.data && (
         <SemanticPanel
