@@ -14,6 +14,7 @@ from ml_project.api.routers.jobs_candidates import router as jobs_candidates_rou
 from ml_project.api.routers.matching import router as matching_router
 from ml_project.api.routers.model_experiments import router as model_experiments_router
 from ml_project.api.routers.shortlists import router as shortlists_router
+from ml_project.api.routers.training import router as training_router
 from ml_project.api.routers.workspaces import router as workspaces_router
 from ml_project.config import get_cors_origins, get_environment, get_jwt_settings
 
@@ -41,6 +42,7 @@ app.include_router(jobs_candidates_router)
 app.include_router(matching_router)
 app.include_router(shortlists_router)
 app.include_router(model_experiments_router)
+app.include_router(training_router)
 app.include_router(workspaces_router)
 
 

@@ -31,7 +31,10 @@ dependencies = [
 export = ["openpyxl>=3.1"]
 database = ["alembic>=1.13", "argon2-cffi>=23.1", "psycopg[binary]>=3.1", "python-dotenv>=1.0"]
 semantic = ["sentence-transformers>=3.0"]
-dev = ["httpx>=0.27,<1", "pytest>=8.0", "ruff>=0.5"]
+# Vercel Queues consumer used by the training worker daemon only. Kept optional
+# so the API image and local installs do not pay for it.
+worker = ["vercel-queue>=0.11,<0.12"]
+dev = ["httpx>=0.27,<1", "pytest>=8.0", "ruff>=0.5", "vercel-queue>=0.11,<0.12"]
 
 [project.scripts]
 ml-project = "ml_project.cli:main"

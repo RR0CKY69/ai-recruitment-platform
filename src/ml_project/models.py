@@ -263,6 +263,12 @@ class JobCandidate(TimestampMixin, Base):
         Index("ix_job_candidates_workspace_id", "workspace_id"),
         Index("ix_job_candidates_job_id", "job_id"),
         Index("ix_job_candidates_candidate_id", "candidate_id"),
+        Index(
+            "ix_job_candidates_workspace_job_active",
+            "workspace_id",
+            "job_id",
+            "removed_at",
+        ),
     )
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
     workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
@@ -470,3 +476,97 @@ class RefreshSession(TimestampMixin, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     user: Mapped[User] = relationship(back_populates="refresh_sessions")
+
+
+class TrainingJob(TimestampMixin, Base):
+    """Durable, PostgreSQL-backed training job.
+
+    One row per requested model training. Status is driven by the background
+    worker (atomic claiming) and never by the API request, so training never
+    runs synchronously inside an API response. Workspace isolation is enforced
+    on ``workspace_id`` for every query.
+    """
+
+    __tablename__ = "training_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')",
+            name="ck_training_jobs_status_valid",
+        ),
+        ForeignKeyConstraint(
+            ["workspace_id"],
+            ["workspaces.id"],
+            name="fk_training_jobs_workspace",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["requested_by_id"],
+            ["users.id"],
+            name="fk_training_jobs_requested_by_user",
+            ondelete="CASCADE",
+        ),
+        Index("ix_training_jobs_workspace_id", "workspace_id"),
+        Index("ix_training_jobs_status", "status"),
+        Index("ix_training_jobs_workspace_status", "workspace_id", "status"),
+        Index("ix_training_jobs_model_type", "model_type"),
+        Index("ix_training_jobs_created_at", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    requested_by_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    model_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    dataset_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    training_config: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="queued")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    lease_duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    artifact_reference: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    error_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    workspace: Mapped[Workspace] = relationship()
+    requested_by: Mapped[User] = relationship()
+
+
+class TrainingOutbox(TimestampMixin, Base):
+    """Transactional outbox for training-job queue publication.
+
+    A training job and its outbox entry are inserted in the same database
+    transaction, so a job is never visible without a corresponding pending
+    outbox record. A publisher durably records queue publication by marking
+    entries ``published``; unrecovered entries are republished on startup.
+    """
+
+    __tablename__ = "training_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'published', 'failed')",
+            name="ck_training_outbox_status_valid",
+        ),
+        Index("ix_training_outbox_status_created", "status", "created_at"),
+        Index("ix_training_outbox_aggregate", "aggregate_type", "aggregate_id"),
+        Index(
+            "uq_training_outbox_idempotency_key",
+            "idempotency_key",
+            unique=True,
+            postgresql_where=text("idempotency_key IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    aggregate_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    aggregate_id: Mapped[uuid.UUID] = mapped_column(nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(50), nullable=False)
+    topic: Mapped[str] = mapped_column(String(200), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    idempotency_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

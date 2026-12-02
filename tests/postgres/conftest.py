@@ -15,20 +15,84 @@ import os
 from collections.abc import Iterator
 
 import pytest
+from alembic import command
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from ml_project.api.dependencies import get_api_session
 from ml_project.api.main import app
-from tests.postgres_conftest import TEST_DATABASE_URL_ENV, postgres_client
+from tests.postgres_conftest import (
+    PROJECT_ROOT,
+    TEST_DATABASE_URL_ENV,
+    _assert_test_database_identity,
+    _validate_test_database_url,
+    postgres_client,
+)
 
 TEST_JWT_SECRET = "test-only-secret-key-with-at-least-32-bytes"
 TEST_JWT_ISSUER = "test-auth-api"
 TEST_JWT_AUDIENCE = "test-clients"
 
 __all__ = ["jwt_test_configuration", "postgres_client"]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def migrated_postgres_test_database() -> Iterator[None]:
+    """Verify the isolated database, apply real migrations, and restore env."""
+    url = _validate_test_database_url(os.getenv(TEST_DATABASE_URL_ENV))
+    previous_database_url = os.environ.get("DATABASE_URL")
+    os.environ["DATABASE_URL"] = url
+    engine = create_engine(url, pool_pre_ping=True)
+    try:
+        with engine.connect() as connection:
+            _assert_test_database_identity(connection, url)
+
+        config = Config(str(PROJECT_ROOT / "alembic.ini"))
+        config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+        command.upgrade(config, "head")
+
+        expected_heads = set(ScriptDirectory.from_config(config).get_heads())
+        with engine.connect() as connection:
+            _assert_test_database_identity(connection, url)
+            schema = inspect(connection)
+            if not schema.has_table("alembic_version"):
+                raise RuntimeError("Alembic did not create its version table.")
+            actual_heads = set(
+                connection.execute(text("SELECT version_num FROM alembic_version")).scalars()
+            )
+            if actual_heads != expected_heads:
+                raise RuntimeError("The test database schema is not at the Alembic head.")
+            required_tables = {
+                "users",
+                "workspaces",
+                "workspace_members",
+                "jobs",
+                "candidates",
+                "job_candidates",
+                "match_results",
+                "shortlists",
+                "evaluation_labels",
+                "evaluation_notes",
+                "refresh_sessions",
+                "audit_logs",
+            }
+            missing_tables = required_tables - set(schema.get_table_names(schema="public"))
+            if missing_tables:
+                raise RuntimeError(
+                    "Alembic completed but required test schema tables are missing: "
+                    + ", ".join(sorted(missing_tables))
+                )
+
+        yield
+    finally:
+        engine.dispose()
+        if previous_database_url is None:
+            os.environ.pop("DATABASE_URL", None)
+        else:
+            os.environ["DATABASE_URL"] = previous_database_url
 
 
 @pytest.fixture
@@ -53,27 +117,10 @@ def jwt_test_configuration(monkeypatch: pytest.MonkeyPatch):
 def postgres_concurrency_client() -> Iterator[tuple[TestClient, sessionmaker[Session]]]:
     """Provide independent PostgreSQL sessions for concurrent API requests.
 
-    Strictly restricted to the local recruitment_test_db database.
+    Strictly restricted to the approved local test database.
     Unlike postgres_client, requests commit through independent connections.
     """
-    url = os.getenv(TEST_DATABASE_URL_ENV)
-    if not url:
-        raise RuntimeError(f"{TEST_DATABASE_URL_ENV} is not set.")
-
-    try:
-        parsed = make_url(url)
-    except Exception as exc:
-        raise RuntimeError("Invalid PostgreSQL test database URL.") from exc
-
-    if (
-        not parsed.drivername.startswith("postgresql+")
-        or parsed.host not in {"localhost", "127.0.0.1"}
-        or parsed.database != "recruitment_test_db"
-    ):
-        raise RuntimeError(
-            "Concurrency tests require postgresql+ on localhost "
-            "and the exact recruitment_test_db database."
-        )
+    url = _validate_test_database_url(os.getenv(TEST_DATABASE_URL_ENV))
 
     engine = create_engine(
         url,
@@ -81,19 +128,21 @@ def postgres_concurrency_client() -> Iterator[tuple[TestClient, sessionmaker[Ses
         pool_size=5,
         max_overflow=0,
     )
-    session_factory = sessionmaker(
-        bind=engine,
-        expire_on_commit=False,
-    )
-
-    def override_session() -> Iterator[Session]:
-        with session_factory() as session:
-            yield session
-
     previous_overrides = app.dependency_overrides.copy()
-    app.dependency_overrides[get_api_session] = override_session
-
     try:
+        with engine.connect() as connection:
+            _assert_test_database_identity(connection, url)
+
+        session_factory = sessionmaker(
+            bind=engine,
+            expire_on_commit=False,
+        )
+
+        def override_session() -> Iterator[Session]:
+            with session_factory() as session:
+                yield session
+
+        app.dependency_overrides[get_api_session] = override_session
         with TestClient(app) as client:
             yield client, session_factory
     finally:

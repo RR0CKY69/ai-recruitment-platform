@@ -52,6 +52,8 @@ EXPECTED_TABLES = {
     "evaluation_notes",
     "audit_logs",
     "refresh_sessions",
+    "training_jobs",
+    "training_outbox",
 }
 IMMUTABLE_EVENT_TABLES = {
     "job_lifecycle_events",

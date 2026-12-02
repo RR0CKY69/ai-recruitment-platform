@@ -113,8 +113,10 @@ MODEL_FACTORIES: dict[str, Any] = {
 DEFAULT_SEED = 42
 
 
-def dataset_fingerprint(dataset: TrainingDataset) -> str:
-    """Stable SHA-256 over pair ids, targets, groups, and feature values."""
+def dataset_fingerprint(
+    dataset: TrainingDataset, *, workspace_id: Any | None = None
+) -> str:
+    """Stable SHA-256 over the training data, optionally scoped to a workspace."""
     payload: dict[str, Any] = {
         "feature_columns": list(dataset.features.columns),
         "pair_ids": list(dataset.pair_id),
@@ -122,6 +124,8 @@ def dataset_fingerprint(dataset: TrainingDataset) -> str:
         "job_groups": list(dataset.job_group),
         "features": dataset.features.round(10).to_dict(orient="records"),
     }
+    if workspace_id is not None:
+        payload["workspace_id"] = str(workspace_id)
     serialized = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(serialized).hexdigest()
 
@@ -243,6 +247,7 @@ def run_experiment(
     n_splits: int | None = None,
     output_dir: Path | None = None,
     experiment_id: str | None = None,
+    workspace_id: Any | None = None,
     feature_subset: list[str] | None = None,
     excluded_features: list[str] | None = None,
 ) -> dict[str, ExperimentResult]:
@@ -286,7 +291,7 @@ def run_experiment(
                 f"Fold {fold_index} has no validation rows."
             )
 
-    fingerprint = dataset_fingerprint(dataset)
+    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
     config = {
         "seed": seed,
         "n_splits": len(folds),

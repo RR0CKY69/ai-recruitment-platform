@@ -61,3 +61,89 @@ export async function fetchModelExperiments(workspaceId: string): Promise<ModelE
   })
   return data
 }
+
+export type TrainingJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
+
+export interface TrainingJob {
+  id: string
+  workspace_id: string
+  requested_by_id: string
+  model_type: 'suitability' | 'ranking' | 'segmentation'
+  dataset_fingerprint: string
+  status: TrainingJobStatus
+  created_at: string
+  started_at: string | null
+  completed_at: string | null
+  metrics: Record<string, unknown>
+  artifact_reference: string | null
+  retry_count: number
+  error_details: string | null
+}
+
+export interface SubmitTrainingResponse {
+  job_id: string
+  status: TrainingJobStatus
+}
+
+export interface ModelTrainingReadiness {
+  model_type: string
+  eligible: boolean
+  can_train_now: boolean
+  blockers: string[]
+  reason: string
+  dataset_fingerprint: string | null
+  eligible_jobs: number
+  eligible_pairs: number
+  required_jobs: number
+  required_pairs: number
+}
+
+export interface TrainingReadinessResponse {
+  workspace_id: string
+  durable_training_available: boolean
+  models: ModelTrainingReadiness[]
+}
+
+export async function submitModelTraining(
+  workspaceId: string,
+  modelType: 'suitability' | 'ranking' | 'segmentation'
+): Promise<SubmitTrainingResponse> {
+  const { data } = await apiClient.post<SubmitTrainingResponse>('/training/jobs', {
+    workspace_id: workspaceId,
+    model_type: modelType,
+  })
+  return data
+}
+
+export async function submitAllEligibleModels(
+  workspaceId: string
+): Promise<SubmitTrainingResponse[]> {
+  const { data } = await apiClient.post<SubmitTrainingResponse[]>('/training/jobs/train-all', {
+    workspace_id: workspaceId,
+  })
+  return data
+}
+
+export async function fetchTrainingJob(
+  workspaceId: string,
+  jobId: string
+): Promise<TrainingJob> {
+  const { data } = await apiClient.get<TrainingJob>(`/training/jobs/${jobId}`, {
+    params: { workspace_id: workspaceId },
+  })
+  return data
+}
+
+export async function fetchTrainingHistory(workspaceId: string): Promise<TrainingJob[]> {
+  const { data } = await apiClient.get<{ jobs: TrainingJob[] }>('/training/jobs', {
+    params: { workspace_id: workspaceId },
+  })
+  return data.jobs
+}
+
+export async function fetchTrainingReadiness(workspaceId: string): Promise<TrainingReadinessResponse> {
+  const { data } = await apiClient.get<TrainingReadinessResponse>('/training/readiness', {
+    params: { workspace_id: workspaceId },
+  })
+  return data
+}

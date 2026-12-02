@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ml_project.capabilities import segmentation, semantic, suitability, time_to_hire
 from ml_project.capabilities.ranking import ranking_readiness
@@ -20,7 +21,7 @@ from ml_project.capabilities.status import (
     CapabilityStatus,
     CapabilityUnavailable,
 )
-from ml_project.config import get_effective_artifact_storage_settings
+from ml_project.config import get_effective_artifact_storage_settings, is_durable_training_available
 from ml_project.feature_extraction import build_training_dataset
 from ml_project.model_registry import ModelRegistry, ModelVersionID
 from ml_project.models import Candidate, EvaluationLabel, Job, JobCandidate
@@ -407,7 +408,8 @@ def _dataset_availability(
     removed_pairs = int(stored_pairs) - int(active_pairs)
 
     dataset = build_training_dataset(session, workspace_id=workspace_id)
-    fingerprint = dataset_fingerprint(dataset)
+    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
+    legacy_fingerprint = dataset_fingerprint(dataset)
     eligible_pairs = len(dataset.target)
     eligible_jobs = int(dataset.job_group.nunique())
     eligible_job_ids = sorted(str(value) for value in dataset.job_group.unique())
@@ -420,16 +422,35 @@ def _dataset_availability(
     snapshot = latest_successful_snapshot(registry_root, workspace_id=workspace_id)
     snapshot_rows = snapshot.get("rows_fitted") if snapshot else None
     snapshot_jobs = snapshot.get("jobs_in_training") if snapshot else None
-    pending_pairs = (
-        max(0, eligible_pairs - int(snapshot_rows))
-        if snapshot_rows is not None
+    trained_pair_ids: set[str] | None = None
+    if snapshot and snapshot.get("version"):
+        model_id = ModelVersionID(suitability.MODEL_NAME, str(snapshot["version"]))
+        metadata_path = ModelRegistry(registry_root).metadata_path(model_id)
+        if metadata_path.is_file():
+            metadata = ModelRegistry(registry_root).get_model_metadata(model_id)
+            recorded_ids = (metadata.get("extra") or {}).get("training_pair_ids")
+            if isinstance(recorded_ids, list) and all(isinstance(item, str) for item in recorded_ids):
+                trained_pair_ids = set(recorded_ids)
+    newly_eligible_pairs = (
+        len({str(value) for value in dataset.pair_id} - trained_pair_ids)
+        if trained_pair_ids is not None
         else None
     )
+    pending_pairs = newly_eligible_pairs
     changed = bool(
         snapshot
         and snapshot.get("dataset_fingerprint")
-        and snapshot.get("dataset_fingerprint") != fingerprint
+        and snapshot.get("dataset_fingerprint") not in {fingerprint, legacy_fingerprint}
     )
+    training_blockers = list(eligibility["blockers"])
+    if snapshot and not changed:
+        training_blockers.append(
+            "The eligible dataset has not changed since the last successful training run."
+        )
+    training_blockers.append(
+        "Durable training is unavailable: deployment has no persistent training-job store or background worker."
+    )
+    durable = is_durable_training_available()
     return {
         "workspace_id": str(workspace_id),
         "has_successful_training": snapshot is not None,
@@ -450,6 +471,8 @@ def _dataset_availability(
         "last_successful_training": snapshot,
         "pairs_pending_next_training": pending_pairs,
         "eligible_pairs_since_last_training": pending_pairs,
+        "newly_eligible_pairs": newly_eligible_pairs,
+        "new_data_comparable": trained_pair_ids is not None,
         "dataset_changed_since_last_training": changed,
         "comparison": {
             "available_jobs": int(stored_jobs),
@@ -463,17 +486,92 @@ def _dataset_availability(
                 "are the frozen snapshot of the last successful explicit run."
             ),
         },
+        "durable_training": durable,
         "retraining": {
-            "available": bool(eligibility["eligible"]),
+            "available": durable and eligibility["eligible"],
             "is_automatic": False,
             "command": RETRAIN_COMMAND,
             "note": (
-                "Retraining is explicit and operator-run. It registers a new "
-                "experimental snapshot and never overwrites the last successful model. "
-                "New eligible records are picked up by the next run automatically."
+                "Durable training jobs are submitted asynchronously and tracked in "
+                "PostgreSQL; a background worker runs training and records results."
+                if durable
+                else (
+                    "The legacy endpoint runs synchronously and records no durable job status. "
+                    "A configured background worker and persistent job store are required "
+                    "before this can be offered as production training."
+                )
             ),
-            "blockers": eligibility["blockers"],
+            "blockers": [
+                blocker
+                for blocker in training_blockers
+                if not (
+                    durable
+                    and ("background worker" in blocker or "Durable training is unavailable" in blocker)
+                )
+            ],
+            "training_supported": durable,
+            "durable_tracking": durable,
         },
+    }
+
+
+def _candidate_count_for_pairs(
+    session: Session, workspace_id: Any, pair_ids: list[str]
+) -> int:
+    if not pair_ids:
+        return 0
+    valid_ids = [UUID(pair_id) for pair_id in pair_ids]
+    return int(
+        session.scalar(
+            select(func.count(func.distinct(JobCandidate.candidate_id))).where(
+                JobCandidate.workspace_id == workspace_id,
+                JobCandidate.id.in_(valid_ids),
+                JobCandidate.removed_at.is_(None),
+            )
+        )
+        or 0
+    )
+
+
+def _supervised_training_readiness(
+    session: Session,
+    workspace_id: Any,
+    dataset: Any,
+    *,
+    minimums: dict[str, int],
+    reason: str,
+) -> dict[str, Any]:
+    pairs = len(dataset.target)
+    jobs = int(dataset.job_group.nunique())
+    candidates = _candidate_count_for_pairs(
+        session, workspace_id, [str(value) for value in dataset.pair_id]
+    )
+    blockers = list(reason and [reason] or [])
+    if pairs < minimums["pairs"]:
+        blockers.append(f"Needs {minimums['pairs'] - pairs} more eligible reviewed pairs.")
+    if jobs < minimums["jobs"]:
+        blockers.append(f"Needs {minimums['jobs'] - jobs} more eligible jobs.")
+    levels = sorted({int(value) for value in dataset.target})
+    if len(levels) < minimums["relevance_levels"]:
+        blockers.append(
+            f"Needs {minimums['relevance_levels'] - len(levels)} more relevance level(s)."
+        )
+    return {
+        "eligible": not blockers,
+        "eligible_jobs": jobs,
+        "required_jobs": minimums["jobs"],
+        "eligible_candidates": candidates,
+        "required_candidates": 0,
+        "eligible_pairs": pairs,
+        "required_pairs": minimums["pairs"],
+        "additional_jobs_required": max(0, minimums["jobs"] - jobs),
+        "additional_candidates_required": 0,
+        "additional_pairs_required": max(0, minimums["pairs"] - pairs),
+        "relevance_levels": levels,
+        "required_relevance_levels": minimums["relevance_levels"],
+        "dataset_fingerprint": dataset_fingerprint(dataset, workspace_id=workspace_id),
+        "blockers": blockers,
+        "reason": "; ".join(blockers) if blockers else "Dataset meets the model-specific training gate.",
     }
 
 
@@ -483,6 +581,66 @@ def build_catalog(
     """Assemble measured readiness for all capabilities in one workspace."""
     suitability_status, registry_info = _suitability_status(registry_root)
     dataset_info = _dataset_availability(session, workspace_id, registry_root)
+    supervised_dataset = build_training_dataset(session, workspace_id=workspace_id)
+    suitability_eligibility = training_eligibility(supervised_dataset)
+    suitability_readiness = _supervised_training_readiness(
+        session,
+        workspace_id,
+        supervised_dataset,
+        minimums={
+            "pairs": suitability_eligibility["minimums"]["pairs"],
+            "jobs": suitability_eligibility["minimums"]["job_groups"],
+            "relevance_levels": suitability_eligibility["minimums"]["relevance_levels"],
+        },
+        reason="",
+    )
+    suitability_snapshot = dataset_info["last_successful_training"] or {}
+    suitability_readiness["previously_used"] = {
+        "jobs": suitability_snapshot.get("jobs_in_training"),
+        "candidates": suitability_snapshot.get("candidates_in_training"),
+        "pairs": suitability_snapshot.get("rows_fitted"),
+        "dataset_fingerprint": suitability_snapshot.get("dataset_fingerprint"),
+    }
+    suitability_readiness["changed_since_training"] = bool(
+        suitability_snapshot.get("dataset_fingerprint")
+        and suitability_snapshot["dataset_fingerprint"]
+        not in {
+            suitability_readiness["dataset_fingerprint"],
+            dataset_fingerprint(supervised_dataset),
+        }
+    )
+    suitability_readiness["newly_eligible_pairs"] = dataset_info["newly_eligible_pairs"]
+    suitability_readiness["new_data_comparable"] = dataset_info["new_data_comparable"]
+    unchanged = bool(
+        suitability_snapshot.get("dataset_fingerprint")
+        and suitability_snapshot["dataset_fingerprint"]
+        in {
+            suitability_readiness["dataset_fingerprint"],
+            dataset_fingerprint(supervised_dataset),
+        }
+    )
+    if unchanged:
+        suitability_readiness["blockers"].append(
+            "The eligible dataset has not changed since the last successful training run."
+        )
+    suitability_readiness["reason"] = "; ".join(suitability_readiness["blockers"]) or (
+        "Dataset meets the suitability training gate."
+    )
+    durable = is_durable_training_available()
+    suitability_readiness["can_train_now"] = (
+        durable and suitability_readiness["eligible"] and not suitability_readiness["blockers"]
+    )
+    suitability_readiness["training_supported"] = durable
+    suitability_readiness["durable_tracking"] = durable
+    suitability_readiness["training_unavailable_reason"] = (
+        None
+        if durable
+        else (
+            "Training is synchronous and has no persistent job store or worker; "
+            "durable training is disabled until deployment infrastructure is configured."
+        )
+    )
+    suitability_status.details["training_readiness"] = suitability_readiness
     last_training = dataset_info["last_successful_training"] or {}
     active_model = last_training.get("active_inference_model") or {}
     registry_info["dataset"] = {
@@ -500,6 +658,39 @@ def build_catalog(
     }
 
     ranking = ranking_readiness(session, workspace_id=workspace_id)
+    ranking_dataset = build_training_dataset(session, workspace_id=workspace_id)
+    ranking_minimum_jobs = int(ranking["minimum_total_job_groups"])
+    ranking_candidates = _candidate_count_for_pairs(
+        session, workspace_id, [str(value) for value in ranking_dataset.pair_id]
+    )
+    ranking_training_blockers = (
+        [] if ranking["feasible_now"] else [ranking["reason"]]
+    )
+    durable = is_durable_training_available()
+    ranking["training_readiness"] = {
+        "eligible": bool(ranking["feasible_now"]),
+        "eligible_jobs": int(ranking["dataset"]["jobs"]),
+        "required_jobs": ranking_minimum_jobs,
+        "eligible_candidates": ranking_candidates,
+        "required_candidates": 0,
+        "eligible_pairs": int(ranking["dataset"]["rows"]),
+        "required_pairs": int(ranking["required_total_pairs"]),
+        "additional_jobs_required": int(ranking["jobs_needed"]),
+        "additional_candidates_required": 0,
+        "additional_pairs_required": int(ranking["additional_pairs_required"]),
+        "dataset_fingerprint": ranking["dataset"]["fingerprint"],
+        "blockers": ranking_training_blockers,
+        "reason": ranking["reason"],
+        "can_train_now": durable and bool(ranking["feasible_now"]) and not ranking_training_blockers,
+        "training_supported": durable,
+        "training_unavailable_reason": (
+            None
+            if durable
+            else "Ranking has no registered model trainer or durable training-job worker."
+        ),
+        "previously_used": {"jobs": None, "candidates": None, "pairs": None, "dataset_fingerprint": None},
+        "newly_eligible_pairs": None,
+    }
     ranking_status = CapabilityStatus(
         key="ranking",
         name="Candidate Ranking",
@@ -521,16 +712,21 @@ def build_catalog(
             "folds": ranking["folds"],
             "metrics_contract": ranking["metrics_contract"],
             "reason": ranking["reason"],
+            "training_readiness": ranking["training_readiness"],
         },
     )
 
-    candidate_count = (
-        session.scalar(
-            select(func.count()).select_from(Candidate).where(Candidate.workspace_id == workspace_id)
-        )
-        or 0
+    candidate_profiles = list(
+        session.scalars(
+            select(Candidate)
+            .options(selectinload(Candidate.skills))
+            .where(Candidate.workspace_id == workspace_id)
+        ).all()
     )
-    segmentation_ready = candidate_count >= segmentation.MIN_CANDIDATES
+    segmentation_readiness = segmentation.training_readiness(
+        candidate_profiles, workspace_id=workspace_id
+    )
+    segmentation_ready = segmentation_readiness["eligible"]
     segmentation_status = CapabilityStatus(
         key="segmentation",
         name="Candidate Segmentation",
@@ -547,9 +743,29 @@ def build_catalog(
             "Small samples give unstable silhouettes.",
         ],
         details={
-            "workspace_candidates": int(candidate_count),
+            "workspace_candidates": len(candidate_profiles),
             "min_candidates": segmentation.MIN_CANDIDATES,
             "features": segmentation.SEGMENTATION_FEATURES,
+            "training_readiness": {
+                **segmentation_readiness,
+                "can_train_now": durable and segmentation_readiness["eligible"] and not segmentation_readiness["blockers"],
+                "training_supported": durable,
+                "additional_jobs_required": 0,
+                "additional_candidates_required": max(
+                    0, segmentation.MIN_CANDIDATES - segmentation_readiness["eligible_candidates"]
+                ),
+                "additional_pairs_required": 0,
+                "training_unavailable_reason": (
+                    None
+                    if durable
+                    else (
+                        "Segmentation can run on demand but has no persisted K-Means trainer "
+                        "or durable training-job worker."
+                    )
+                ),
+                "previously_used": {"jobs": None, "candidates": None, "pairs": None, "dataset_fingerprint": None},
+                "newly_eligible_pairs": None,
+            },
         },
     )
 

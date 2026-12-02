@@ -9,6 +9,8 @@ signal and is never converted into a suitability label.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import warnings
 from typing import Any
 
@@ -72,6 +74,71 @@ def _raw_rows(candidates: list[Candidate]) -> np.ndarray:
             ]
         )
     return np.asarray(rows, dtype=float)
+
+
+def training_readiness(
+    candidates: list[Candidate], *, workspace_id: Any | None = None
+) -> dict[str, Any]:
+    """Measure clustering readiness from usable non-sensitive profile data."""
+    scoped_candidates = [
+        candidate
+        for candidate in candidates
+        if workspace_id is None or str(candidate.workspace_id) == str(workspace_id)
+    ]
+    eligible = sorted(
+        _usable_candidates(scoped_candidates), key=lambda candidate: str(candidate.id)
+    )
+    matrix, _ = _select_columns(_raw_rows(eligible)) if eligible else (
+        np.empty((0, 0), dtype=float),
+        [],
+    )
+    if matrix.size:
+        matrix = _impute(matrix)
+        distinct_profiles = int(np.unique(matrix, axis=0).shape[0])
+    else:
+        distinct_profiles = 0
+    fingerprint = None
+    if workspace_id is not None:
+        payload = {
+            "workspace_id": str(workspace_id),
+            "candidate_ids": sorted(str(candidate.id) for candidate in eligible),
+            "features": matrix.round(10).tolist() if matrix.size else [],
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+    blockers = []
+    if len(eligible) < MIN_CANDIDATES:
+        blockers.append(
+            f"Needs at least {MIN_CANDIDATES} usable workspace profiles; found {len(eligible)}."
+        )
+    if distinct_profiles < 2:
+        blockers.append("At least two distinct profile feature vectors are required.")
+    return {
+        "capability": CAPABILITY_KEY,
+        "eligible": not blockers,
+        "eligible_candidates": len(eligible),
+        "required_candidates": MIN_CANDIDATES,
+        "distinct_profiles": distinct_profiles,
+        "eligible_jobs": 0,
+        "required_jobs": 0,
+        "eligible_pairs": 0,
+        "required_pairs": 0,
+        "dataset_fingerprint": fingerprint,
+        "blockers": blockers,
+        "reason": "; ".join(blockers) if blockers else "Candidate population meets K-Means requirements.",
+    }
+
+
+def _usable_candidates(candidates: list[Candidate]) -> list[Candidate]:
+    return [
+        candidate
+        for candidate in candidates
+        if candidate.experience_years is not None
+        or any(skill.name for skill in (candidate.skills or []))
+        or bool((candidate.summary or "").strip())
+        or bool((candidate.current_title or "").strip())
+    ]
 
 
 def _select_columns(matrix: np.ndarray) -> tuple[np.ndarray, list[str]]:
@@ -143,13 +210,10 @@ def segment_candidates(
     candidates: list[Candidate], *, n_clusters: int | None = None
 ) -> dict[str, Any]:
     """Cluster candidates by profile structure; read-only and non-sensitive."""
-    if len(candidates) < MIN_CANDIDATES:
-        raise CapabilityUnavailable(
-            CAPABILITY_KEY,
-            f"needs at least {MIN_CANDIDATES} workspace candidates, found {len(candidates)}",
-        )
-
-    candidates = sorted(candidates, key=lambda candidate: str(candidate.id))
+    readiness = training_readiness(candidates)
+    if not readiness["eligible"]:
+        raise CapabilityUnavailable(CAPABILITY_KEY, readiness["reason"])
+    candidates = sorted(_usable_candidates(candidates), key=lambda candidate: str(candidate.id))
     selected, used_features = _select_columns(_raw_rows(candidates))
     matrix = _impute(selected)
 

@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 
 import DatasetTrainingPanel from './DatasetTrainingPanel'
 import type { DatasetAvailability } from './aiApi'
@@ -34,18 +35,23 @@ const dataset: DatasetAvailability = {
     trained_at_utc: '2026-11-01T00:00:00+00:00',
     rows_fitted: 69,
     jobs_in_training: 8,
+    candidates_in_training: 42,
     dataset_fingerprint: 'snapshot-fingerprint',
+    metrics: { macro_f1: 0.73, balanced_accuracy: 0.71 },
     experiment_id: 'retrain_20261101',
     is_active_inference_model: true,
     active_inference_model: {
       version: '0.1.1-exp',
       rows_fitted: 69,
       jobs_in_training: 8,
+      candidates_in_training: 42,
       trained_at_utc: '2026-11-01T00:00:00+00:00',
     },
     other_snapshots: [],
   },
   pairs_pending_next_training: 621,
+  newly_eligible_pairs: 621,
+  new_data_comparable: true,
   dataset_changed_since_last_training: true,
   has_successful_training: true,
   comparison: {
@@ -58,15 +64,18 @@ const dataset: DatasetAvailability = {
     note: 'Current availability is measured now.',
   },
   retraining: {
-    available: true,
+    available: false,
     is_automatic: false,
     command: 'python scripts/retrain_suitability.py',
-    note: 'Retraining is explicit.',
-    blockers: [],
+    note: 'No persistent training worker is configured.',
+    blockers: ['Durable training is unavailable.'],
+    training_supported: false,
+    durable_tracking: false,
   },
 }
 
-test('dataset panel separates current availability from the last training snapshot', () => {
+test('dataset panel separates current availability from the last training snapshot', async () => {
+  const user = userEvent.setup()
   render(<DatasetTrainingPanel dataset={dataset} />)
 
   expect(screen.getByTestId('available-jobs')).toHaveTextContent('74')
@@ -77,10 +86,15 @@ test('dataset panel separates current availability from the last training snapsh
   expect(screen.getByTestId('last-training-pairs')).toHaveTextContent('69')
   expect(screen.getByTestId('last-training-jobs')).toHaveTextContent('8')
   expect(screen.getByText('New eligible data since last training')).toBeInTheDocument()
-  expect(screen.getByText(/python scripts\/retrain_suitability.py/)).toBeInTheDocument()
+  await user.click(screen.getByText('Training history'))
+  await user.click(screen.getByText('View blockers'))
+  expect(screen.getByText(/Durable training is unavailable/)).toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /Train all eligible models/i })).toBeDisabled()
+  expect(screen.getByText(/macro-F1 0.730 · balanced accuracy 0.710/)).toBeInTheDocument()
 })
 
-test('dataset panel explains blockers instead of offering retraining', () => {
+test('dataset panel explains blockers instead of offering retraining', async () => {
+  const user = userEvent.setup()
   render(
     <DatasetTrainingPanel
       dataset={{
@@ -99,20 +113,24 @@ test('dataset panel explains blockers instead of offering retraining', () => {
     />,
   )
 
-  expect(screen.getByText(/Retraining is not available yet/)).toBeInTheDocument()
+  expect(screen.getByText('Training unavailable')).toBeInTheDocument()
+  await user.click(screen.getByText('View blockers'))
   expect(screen.getByText(/needs at least 30 eligible pairs/)).toBeInTheDocument()
   expect(
     screen.queryByText(/python scripts\/retrain_suitability.py/),
   ).not.toBeInTheDocument()
 })
 
-test('dataset panel reports when no successful training run is registered', () => {
+test('dataset panel reports when no successful training run is registered', async () => {
+  const user = userEvent.setup()
   render(
     <DatasetTrainingPanel
       dataset={{
         ...dataset,
         last_successful_training: null,
         pairs_pending_next_training: null,
+        newly_eligible_pairs: null,
+        new_data_comparable: false,
         dataset_changed_since_last_training: false,
         has_successful_training: false,
         comparison: {
@@ -127,4 +145,6 @@ test('dataset panel reports when no successful training run is registered', () =
   expect(screen.getByTestId('last-training-pairs')).toHaveTextContent('—')
   expect(screen.getByTestId('last-training-jobs')).toHaveTextContent('—')
   expect(screen.getByText('No training run recorded')).toBeInTheDocument()
+  await user.click(screen.getByText('Training history'))
+  expect(screen.getByText(/No successful training run is recorded/)).toBeInTheDocument()
 })

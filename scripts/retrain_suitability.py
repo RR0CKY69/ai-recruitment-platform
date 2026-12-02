@@ -6,7 +6,7 @@ NEW registry version. Existing snapshots are never overwritten, so a failed
 run leaves the last successful model and metadata untouched.
 
 Usage:
-    python scripts/retrain_suitability.py [--dry-run]
+    python scripts/retrain_suitability.py --workspace-id <workspace_uuid> [--dry-run]
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from uuid import UUID
 
 from sqlalchemy import text
 
@@ -38,12 +39,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="report eligibility and the next version without fitting or registering",
     )
+    parser.add_argument(
+        "--workspace-id",
+        type=UUID,
+        required=True,
+        help="workspace whose eligible reviewed pairs are used for this run",
+    )
     args = parser.parse_args(argv)
 
     session = get_default_session_factory()()
     try:
         session.execute(text("SET TRANSACTION READ ONLY"))
-        dataset = build_training_dataset(session)
+        dataset = build_training_dataset(session, workspace_id=args.workspace_id)
         eligibility = training_eligibility(dataset)
         if not eligibility["eligible"]:
             print(json.dumps({"eligible": False, "eligibility": eligibility}, indent=2))
@@ -51,6 +58,7 @@ def main(argv: list[str] | None = None) -> int:
         registry = ModelRegistry()
         plan = {
             "eligible": True,
+            "workspace_id": str(args.workspace_id),
             "eligibility": eligibility,
             "next_version": next_version(registry),
         }
@@ -59,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         result = retrain_suitability(
             session,
+            workspace_id=args.workspace_id,
             registry_root=registry.root,
             reports_dir=PROJECT_ROOT / "reports" / "experiments",
         )

@@ -5,21 +5,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 vi.mock('./aiApi', () => ({
   fetchCapabilities: vi.fn(),
-  fetchRankingReadiness: vi.fn(),
   fetchSegmentation: vi.fn(),
   fetchTimeToHireAnalytics: vi.fn(),
   predictSuitability: vi.fn(),
   rankCandidates: vi.fn(),
-  retrainSuitability: vi.fn(),
 }))
 
 import {
   fetchCapabilities,
-  fetchRankingReadiness,
   fetchTimeToHireAnalytics,
   predictSuitability,
   rankCandidates,
-  retrainSuitability,
 } from './aiApi'
 import AIMatchingCenter from './AIMatchingCenter'
 
@@ -28,9 +24,9 @@ const catalog = {
   baseline: { name: 'TF-IDF + cosine similarity', status: 'production baseline', module: 'm' },
   registry: {},
   capabilities: [
-    { key: 'suitability', name: 'Suitability Prediction', purpose: 'p', method: 'm', state: 'experimental', trained: true, evaluated: true, integration: 'i', limitations: [], details: { registry: {} } },
-    { key: 'ranking', name: 'Candidate Ranking', purpose: 'p', method: 'm', state: 'not_trained', trained: false, evaluated: false, integration: 'i', limitations: [], details: {} },
-    { key: 'segmentation', name: 'Candidate Segmentation', purpose: 'p', method: 'm', state: 'experimental', trained: false, evaluated: false, integration: 'i', limitations: [], details: {} },
+    { key: 'suitability', name: 'Suitability Prediction', purpose: 'p', method: 'm', state: 'experimental', trained: true, evaluated: true, integration: 'i', limitations: [], details: { registry: {}, training_readiness: { eligible: true, can_train_now: false, eligible_jobs: 9, required_jobs: 2, eligible_candidates: 20, required_candidates: 0, eligible_pairs: 74, required_pairs: 10, newly_eligible_pairs: 5, additional_jobs_required: 0, additional_candidates_required: 0, additional_pairs_required: 0, reason: 'Dataset meets the suitability training gate.', previously_used: { jobs: 8, candidates: 18, pairs: 69 }, training_unavailable_reason: 'No durable training worker.' } } },
+    { key: 'ranking', name: 'Candidate Ranking', purpose: 'p', method: 'm', state: 'not_trained', trained: false, evaluated: false, integration: 'i', limitations: [], details: { training_readiness: { eligible: true, can_train_now: false, eligible_jobs: 15, required_jobs: 15, eligible_candidates: 20, required_candidates: 0, eligible_pairs: 75, required_pairs: 75, newly_eligible_pairs: null, additional_jobs_required: 0, additional_candidates_required: 0, additional_pairs_required: 0, reason: 'No ranker is registered.', previously_used: { jobs: null, candidates: null, pairs: null }, training_unavailable_reason: 'No durable training worker.' } } },
+    { key: 'segmentation', name: 'Candidate Segmentation', purpose: 'p', method: 'm', state: 'experimental', trained: false, evaluated: false, integration: 'i', limitations: [], details: { training_readiness: { eligible: true, can_train_now: false, eligible_jobs: 0, required_jobs: 0, eligible_candidates: 20, required_candidates: 12, eligible_pairs: 0, required_pairs: 0, newly_eligible_pairs: null, additional_jobs_required: 0, additional_candidates_required: 0, additional_pairs_required: 0, reason: 'Candidate population meets K-Means requirements.', previously_used: { jobs: null, candidates: null, pairs: null }, training_unavailable_reason: 'No durable training worker.' } } },
   ],
   dataset: {
     workspace_id: 'ws-1',
@@ -58,13 +54,14 @@ const catalog = {
       available_pairs: 105, eligible_training_pairs: 74, last_training_pairs: 69,
       note: '',
     },
-    retraining: { available: true, is_automatic: false, command: 'python scripts/retrain_suitability.py', note: '', blockers: [] },
+    newly_eligible_pairs: 5,
+    new_data_comparable: true,
+    retraining: { available: false, is_automatic: false, command: 'python scripts/retrain_suitability.py --workspace-id <workspace_uuid>', note: 'No durable job store or background worker is configured.', blockers: ['Durable training unavailable.'], training_supported: false, durable_tracking: false },
   },
 }
 
 function setup() {
   vi.mocked(fetchCapabilities).mockResolvedValue(catalog as never)
-  vi.mocked(fetchRankingReadiness).mockResolvedValue({ feasible_now: true, state: 'trainable', reason: 'Ready', jobs_needed: 0, folds_passing: 5, folds_required: 5 } as never)
   vi.mocked(fetchTimeToHireAnalytics).mockResolvedValue({ capability: 'time_to_hire', state: 'insufficient_history', prediction_available: false, metrics: {}, coverage: {}, blockers: ['Insufficient lifecycle history'] } as never)
 }
 
@@ -86,6 +83,21 @@ test('shows only the training panel and five model cards', async () => {
   expect(screen.getByTestId('model-card-segmentation')).toBeInTheDocument()
   expect(screen.getByTestId('model-card-semantic')).toBeInTheDocument()
   expect(screen.getByTestId('model-card-time-to-hire')).toBeInTheDocument()
+})
+
+test('keeps model cards concise and puts detailed readiness counts behind disclosure', async () => {
+  setup()
+  const user = userEvent.setup()
+  renderCenter()
+
+  expect(await screen.findAllByText('Training readiness')).toHaveLength(5)
+  expect(screen.getAllByText('Dataset eligible')).toHaveLength(3)
+  const firstDetails = screen.getAllByText('Dataset details')[0]
+  expect(firstDetails.closest('details')).not.toHaveAttribute('open')
+  await user.click(firstDetails)
+  expect(firstDetails.closest('details')).toHaveAttribute('open')
+  expect(screen.getAllByText(/Eligible \/ required:/)).toHaveLength(3)
+  expect(screen.getAllByText(/Previously used:/)).toHaveLength(3)
 })
 
 test('one dynamic output replaces the previous model output', async () => {
@@ -118,25 +130,24 @@ test('one dynamic output replaces the previous model output', async () => {
 
   await user.click(await screen.findByRole('button', { name: 'Run Suitability Prediction' }))
   expect(await screen.findByText('Suitability Candidate')).toBeInTheDocument()
+  expect(predictSuitability).toHaveBeenCalledWith('ws-1', 'job-1')
+  expect(screen.getByText('Algorithm: Random Forest Classifier')).toBeInTheDocument()
+  expect(screen.getByText('Execution status: Completed')).toBeInTheDocument()
+  expect(screen.getByText(/Uncalibrated class probabilities.*human reviewer remains responsible/)).toBeInTheDocument()
 
-  await user.click(screen.getByRole('button', { name: 'Run Candidate Ranking' }))
+  await user.click(screen.getByRole('button', { name: 'Run Candidate Ranking (heuristic)' }))
   expect(await screen.findByText('Ranked Candidate')).toBeInTheDocument()
   expect(screen.queryByText('Suitability Candidate')).not.toBeInTheDocument()
   expect(screen.getAllByRole('region', { name: 'Model output' })).toHaveLength(1)
 })
 
-test('individual suitability training is workspace scoped and prevents duplicate submissions', async () => {
+test('training stays disabled and explains the missing durable worker', async () => {
   setup()
-  let resolveTraining!: (value: unknown) => void
-  vi.mocked(retrainSuitability).mockReturnValue(new Promise(resolve => { resolveTraining = resolve }) as never)
-  const user = userEvent.setup()
   renderCenter()
-  const trainButton = await screen.findByRole('button', { name: 'Train Suitability Model' })
-  await user.click(trainButton)
-  expect(retrainSuitability).toHaveBeenCalledWith('ws-1')
-  expect(trainButton).toBeDisabled()
-  resolveTraining({ model_version_id: 'suitability-rf__0.1.2-exp', dataset_fingerprint: 'fp', lifecycle_status: 'experimental', artifact_sha256: null, eligibility: {} })
-  expect(await screen.findByText(/Suitability training complete/)).toBeInTheDocument()
+  expect(await screen.findByText('Training unavailable')).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Train Suitability Prediction' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /Train all eligible models/i })).toBeDisabled()
+  expect(screen.getByText(/no durable job store or background worker is configured/i)).toBeInTheDocument()
 })
 
 test('model output errors are shown honestly', async () => {

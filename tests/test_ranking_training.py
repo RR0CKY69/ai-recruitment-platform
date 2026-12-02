@@ -128,6 +128,11 @@ def test_training_experiment_runs_both_algorithms(db, tmp_path):
         assert agg["coverage"] == 1.0
 
 
+def test_training_requires_workspace_scope(db):
+    with pytest.raises(RankingTrainingNotReady, match="workspace_id is required"):
+        train_ranking_experiment(db)
+
+
 def test_artifact_is_valid_json(db, tmp_path):
     """Saved artifact file is valid JSON with expected structure."""
     _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)

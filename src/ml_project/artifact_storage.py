@@ -291,6 +291,9 @@ class TigrisArtifactStorage(ArtifactStorage):
         self._read_secret = settings.read_secret_access_key
         self._write_key = settings.write_access_key_id
         self._write_secret = settings.write_secret_access_key
+        self.connect_timeout_seconds = settings.connect_timeout_seconds
+        self.read_timeout_seconds = settings.read_timeout_seconds
+        self.max_attempts = settings.max_attempts
         self._read_only = read_only
         self._clients: dict[tuple[bool, str | None], Any] = {}
 
@@ -315,9 +318,12 @@ class TigrisArtifactStorage(ArtifactStorage):
                 aws_access_key_id=key,
                 aws_secret_access_key=secret,
                 config=self._BotoConfig(
-                    connect_timeout=5,
-                    read_timeout=5,
-                    retries={"max_attempts": 1},
+                    connect_timeout=self.connect_timeout_seconds,
+                    read_timeout=self.read_timeout_seconds,
+                    retries={
+                        "max_attempts": self.max_attempts,
+                        "mode": "standard",
+                    },
                 ),
             )
             self._clients[cache_key] = client

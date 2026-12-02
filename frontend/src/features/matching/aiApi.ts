@@ -23,6 +23,29 @@ export interface CapabilityStatus {
   details: Record<string, unknown>
 }
 
+export interface ModelTrainingReadiness {
+  eligible: boolean
+  can_train_now: boolean
+  eligible_jobs: number
+  required_jobs: number
+  eligible_candidates: number
+  required_candidates: number
+  eligible_pairs: number
+  required_pairs: number
+  newly_eligible_pairs: number | null
+  additional_jobs_required?: number
+  additional_candidates_required?: number
+  additional_pairs_required?: number
+  previously_used?: {
+    jobs: number | null
+    candidates: number | null
+    pairs: number | null
+  }
+  reason: string
+  training_supported?: boolean
+  training_unavailable_reason?: string
+}
+
 export interface DatasetAvailability {
   workspace_id: string
   current: {
@@ -53,14 +76,18 @@ export interface DatasetAvailability {
     trained_at_utc: string | null
     rows_fitted: number | null
     jobs_in_training: number | null
+    candidates_in_training: number | null
     dataset_fingerprint: string | null
+    metrics?: { macro_f1?: number; balanced_accuracy?: number }
     experiment_id: string | null
     is_active_inference_model: boolean
     active_inference_model: {
       version: string | null
       rows_fitted: number | null
       jobs_in_training: number | null
+      candidates_in_training: number | null
       trained_at_utc: string | null
+      metrics?: { macro_f1?: number; balanced_accuracy?: number }
     } | null
     other_snapshots: {
       model_version_id: string | null
@@ -69,9 +96,12 @@ export interface DatasetAvailability {
       jobs_in_training: number | null
       trained_at_utc: string | null
       is_active_inference_model: boolean
+      metrics?: { macro_f1?: number; balanced_accuracy?: number }
     }[]
   } | null
   pairs_pending_next_training: number | null
+  newly_eligible_pairs: number | null
+  new_data_comparable: boolean
   dataset_changed_since_last_training: boolean
   has_successful_training: boolean
   comparison: {
@@ -89,6 +119,8 @@ export interface DatasetAvailability {
     command: string
     note: string
     blockers: string[]
+    training_supported?: boolean
+    durable_tracking?: boolean
   }
 }
 
@@ -296,13 +328,6 @@ export const predictSuitability = (workspaceId: string, jobId: string) =>
 export const rankCandidates = (workspaceId: string, jobId: string) =>
   apiClient
     .post<RankingResponse>('/matching/ranking', { workspace_id: workspaceId, job_id: jobId })
-    .then(r => r.data)
-
-export const fetchRankingReadiness = (workspaceId: string) =>
-  apiClient
-    .get<RankingResponse['readiness']>('/matching/ranking/readiness', {
-      params: { workspace_id: workspaceId },
-    })
     .then(r => r.data)
 
 export const fetchSemanticStatus = (workspaceId: string, refresh = false) =>

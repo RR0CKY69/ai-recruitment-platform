@@ -368,6 +368,7 @@ def create_experimental_snapshot(
     macro_f1: float | None = None,
     balanced_accuracy: float | None = None,
     per_class_metrics: dict[str, dict[str, float]] | None = None,
+    candidates_in_training: int | None = None,
 ) -> dict[str, Any]:
     """Fit an experimental snapshot on the complete dataset and register it.
 
@@ -405,7 +406,7 @@ def create_experimental_snapshot(
         model_id,
         algorithm=algorithm,
         experiment_id=experiment_id,
-        dataset_fingerprint=dataset_fingerprint(dataset),
+        dataset_fingerprint=dataset_fingerprint(dataset, workspace_id=workspace_id),
         feature_schema_version="2.1",
         feature_columns=subset_cols,
         excluded_features=excluded,
@@ -424,6 +425,8 @@ def create_experimental_snapshot(
             "snapshot_fitted_on": "complete current training dataset",
             "rows_fitted": len(dataset.target),
             "jobs_in_training": int(dataset.job_group.nunique()),
+            "candidates_in_training": candidates_in_training,
+            "training_pair_ids": sorted(str(value) for value in dataset.pair_id),
             "independent_validation": False,
             **({"workspace_id": workspace_id} if workspace_id is not None else {}),
         },

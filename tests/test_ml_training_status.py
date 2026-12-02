@@ -192,7 +192,11 @@ def _seeded_workspace(db: Session, slug: str = "ml-status", jobs: int = 2):
 
 def _facts(session: Session, workspace: Workspace) -> tuple[int, int, str]:
     dataset = build_training_dataset(session, workspace_id=workspace.id)
-    return len(dataset.target), int(dataset.job_group.nunique()), dataset_fingerprint(dataset)
+    return (
+        len(dataset.target),
+        int(dataset.job_group.nunique()),
+        dataset_fingerprint(dataset, workspace_id=workspace.id),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +350,9 @@ def test_status_counts_match_rows_actually_used_for_training(db, tmp_path):
     assert info["comparison"]["eligible_training_pairs"] == len(dataset.target)
     assert info["comparison"]["eligible_training_jobs"] == int(dataset.job_group.nunique())
     assert set(info["current"]["eligible_job_ids"]) == set(dataset.job_group)
-    assert info["current"]["dataset_fingerprint"] == dataset_fingerprint(dataset)
+    assert info["current"]["dataset_fingerprint"] == dataset_fingerprint(
+        dataset, workspace_id=workspace.id
+    )
 
 
 def test_new_data_grows_current_counts_without_moving_training_snapshot(db, tmp_path):
@@ -369,9 +375,27 @@ def test_new_data_grows_current_counts_without_moving_training_snapshot(db, tmp_
     assert updated["last_successful_training"]["jobs_in_training"] == trained_jobs
     assert updated["dataset_changed_since_last_training"] is True
     assert updated["pairs_pending_next_training"] == 6
+    assert updated["newly_eligible_pairs"] == 6
+    assert updated["new_data_comparable"] is True
     assert updated["comparison"]["last_training_pairs"] == trained_pairs
     assert updated["comparison"]["last_training_jobs"] == trained_jobs
     assert updated["comparison"]["eligible_training_pairs"] == updated["current"]["eligible_pairs"]
+
+
+def test_retraining_rejects_unchanged_dataset(db, tmp_path):
+    _reviewer, workspace = _seeded_workspace(db)
+    registry_root = tmp_path / "registry"
+    _snapshot(db, registry_root)
+
+    with pytest.raises(RetrainingNotEligible, match="has not changed"):
+        retrain_suitability(
+            db, workspace_id=workspace.id, registry_root=registry_root
+        )
+
+
+def test_retraining_requires_a_workspace_scope(db):
+    with pytest.raises(RetrainingNotEligible, match="workspace_id is required"):
+        retrain_suitability(db)
 
 
 def test_catalog_dataset_section_reports_current_backend_state(db, tmp_path):
@@ -399,7 +423,8 @@ def test_catalog_dataset_section_reports_current_backend_state(db, tmp_path):
         "last_successful_training"
     ]["dataset_fingerprint"]
     assert dataset_info["last_successful_training"]["rows_fitted"] < expected_pairs
-    assert dataset_info["retraining"]["available"] is True
+    assert dataset_info["retraining"]["available"] is False
+    assert dataset_info["retraining"]["training_supported"] is False
     assert dataset_info["retraining"]["is_automatic"] is False
     # Registry mirror agrees with the dataset section (no divergent counts).
     assert catalog["registry"]["dataset"]["eligible_pairs"] == expected_pairs
@@ -483,7 +508,9 @@ def test_retraining_gate_still_requires_eligible_data(db):
         "relevance_levels": 2,
     }
     with pytest.raises(RetrainingNotEligible):
-        retrain_suitability(db, registry_root=Path("unused"))
+        retrain_suitability(
+            db, workspace_id=workspace.id, registry_root=Path("unused")
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +553,7 @@ def test_successful_retrain_registers_new_version_with_new_counts(db, tmp_path):
     assert updated["rows_fitted"] == expected_pairs
     assert updated["jobs_in_training"] == expected_jobs
     assert updated["dataset_fingerprint"] == expected_fingerprint
+    assert updated["metrics"]["macro_f1"] == new_metadata["metrics"]["macro_f1"]
     assert updated["is_active_inference_model"] is False
     assert updated["active_inference_model"]["version"] == suitability.MODEL_VERSION
     assert updated["active_inference_model"]["rows_fitted"] == 12
@@ -535,20 +563,27 @@ def test_successful_retrain_registers_new_version_with_new_counts(db, tmp_path):
 
 
 def test_failed_retrain_preserves_previous_successful_model(db, tmp_path, monkeypatch):
-    _reviewer, _workspace = _seeded_workspace(db)
+    reviewer, workspace = _seeded_workspace(db)
     registry_root = tmp_path / "registry"
     registry = _snapshot(db, registry_root)
     active_id = ModelVersionID(suitability.MODEL_NAME, suitability.MODEL_VERSION)
     before_metadata = json.loads(registry.metadata_path(active_id).read_text("utf-8"))
     before_artifact = registry.artifact_path(active_id).read_bytes()
     before_snapshot = latest_successful_snapshot(registry_root)
+    _add_eligible_job(db, workspace, reviewer, index=50)
+    db.commit()
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("training harness crashed")
 
     monkeypatch.setattr("ml_project.capabilities.retraining.run_experiment", _boom)
     with pytest.raises(RuntimeError, match="training harness crashed"):
-        retrain_suitability(db, registry_root=registry_root, reports_dir=tmp_path / "reports")
+        retrain_suitability(
+            db,
+            workspace_id=workspace.id,
+            registry_root=registry_root,
+            reports_dir=tmp_path / "reports",
+        )
 
     after_metadata = json.loads(registry.metadata_path(active_id).read_text("utf-8"))
     assert after_metadata == before_metadata
@@ -561,10 +596,11 @@ def test_failed_retrain_preserves_previous_successful_model(db, tmp_path, monkey
 
 
 def test_ineligible_retrain_run_does_not_register_anything(db, tmp_path):
+    _reviewer, workspace = _make_workspace(db, "empty-retrain")
     registry_root = tmp_path / "registry"
     ModelRegistry(registry_root).ensure_dirs()
     with pytest.raises(RetrainingNotEligible):
-        retrain_suitability(db, registry_root=registry_root)
+        retrain_suitability(db, workspace_id=workspace.id, registry_root=registry_root)
     assert ModelRegistry(registry_root).list_models() == []
     assert latest_successful_snapshot(registry_root) is None
 

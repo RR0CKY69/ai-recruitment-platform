@@ -133,15 +133,14 @@ def test_explicit_engine_url_normalizes_bare_postgres(monkeypatch) -> None:
 
 
 def test_alembic_environment_shares_the_single_normalization(monkeypatch) -> None:
-    """migrations/env.py must not carry its own duplicate normalization."""
+    """Alembic uses the central normalizer and respects explicit URLs."""
 
     from pathlib import Path
 
     source = Path("migrations/env.py").read_text(encoding="utf-8")
-    assert "normalize_database_url" not in source or "get_database_url" in source
     assert 'url.set(drivername="postgresql+psycopg")' not in source
-    # It relies on the central helper instead.
-    assert "from ml_project.config import get_database_url" in source
+    assert "from ml_project.config import get_database_url, normalize_database_url" in source
+    assert 'config.get_main_option("sqlalchemy.url")' in source
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@localhost/app")
     assert make_url(get_database_url()).drivername == PSYCOPG3_DRIVER

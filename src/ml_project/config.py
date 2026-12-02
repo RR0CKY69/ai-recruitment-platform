@@ -421,6 +421,16 @@ ARTIFACT_STORAGE_WRITE_KEY_ENV = "ML_ARTIFACT_WRITE_ACCESS_KEY_ID"
 ARTIFACT_STORAGE_WRITE_SECRET_ENV = "ML_ARTIFACT_WRITE_SECRET_ACCESS_KEY"
 ARTIFACT_STORAGE_READ_KEY_ENV = "ML_ARTIFACT_READ_ACCESS_KEY_ID"
 ARTIFACT_STORAGE_READ_SECRET_ENV = "ML_ARTIFACT_READ_SECRET_ACCESS_KEY"
+#: Optional S3 client tuning for large model artifacts. A multi-MB joblib
+#: upload/download over a cold connection routinely exceeds a few seconds, so
+#: these default well above the previous 5s and are overridable per deployment.
+ARTIFACT_STORAGE_CONNECT_TIMEOUT_ENV = "ML_ARTIFACT_CONNECT_TIMEOUT_SECONDS"
+ARTIFACT_STORAGE_READ_TIMEOUT_ENV = "ML_ARTIFACT_READ_TIMEOUT_SECONDS"
+ARTIFACT_STORAGE_MAX_ATTEMPTS_ENV = "ML_ARTIFACT_MAX_ATTEMPTS"
+
+DEFAULT_ARTIFACT_CONNECT_TIMEOUT_SECONDS = 15.0
+DEFAULT_ARTIFACT_READ_TIMEOUT_SECONDS = 120.0
+DEFAULT_ARTIFACT_MAX_ATTEMPTS = 3
 
 SUPPORTED_ARTIFACT_BACKENDS = frozenset({"local", "tigris"})
 DEFAULT_ARTIFACT_STORAGE_BACKEND = "local"
@@ -449,6 +459,10 @@ class ArtifactStorageSettings:
     write_secret_access_key: str | None
     read_access_key_id: str | None
     read_secret_access_key: str | None
+    #: S3 client tuning; defaults suit multi-MB artifacts.
+    connect_timeout_seconds: float = DEFAULT_ARTIFACT_CONNECT_TIMEOUT_SECONDS
+    read_timeout_seconds: float = DEFAULT_ARTIFACT_READ_TIMEOUT_SECONDS
+    max_attempts: int = DEFAULT_ARTIFACT_MAX_ATTEMPTS
 
     @property
     def is_local(self) -> bool:
@@ -511,12 +525,61 @@ def get_artifact_storage_settings() -> ArtifactStorageSettings:
         write_secret_access_key=write_secret,
         read_access_key_id=read_key,
         read_secret_access_key=read_secret,
+        connect_timeout_seconds=_env_float(
+            ARTIFACT_STORAGE_CONNECT_TIMEOUT_ENV,
+            DEFAULT_ARTIFACT_CONNECT_TIMEOUT_SECONDS,
+        ),
+        read_timeout_seconds=_env_float(
+            ARTIFACT_STORAGE_READ_TIMEOUT_ENV,
+            DEFAULT_ARTIFACT_READ_TIMEOUT_SECONDS,
+        ),
+        max_attempts=_env_int(
+            ARTIFACT_STORAGE_MAX_ATTEMPTS_ENV, DEFAULT_ARTIFACT_MAX_ATTEMPTS
+        ),
     )
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be a number, got {raw!r}.") from None
+    if value <= 0:
+        raise RuntimeError(f"{name} must be greater than zero, got {value!r}.")
+    return value
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}.") from None
+    if value < 1:
+        raise RuntimeError(f"{name} must be at least 1, got {value!r}.")
+    return value
 
 
 def _env_str(name: str) -> str | None:
     value = os.getenv(name, "").strip()
     return value or None
+
+
+def is_durable_training_available() -> bool:
+    """Return whether durable (asynchronous) training is activated.
+
+    Durable training requires the persistent training-job store (migration
+    ``a1b2c3d4e5f6``) and a background worker (Vercel Daemon) to be deployed
+    and configured. It is opt-in via ``ML_DURABLE_TRAINING_ENABLED`` so the
+    existing synchronous behaviour is unchanged until operations enables it.
+    """
+    raw = os.getenv("ML_DURABLE_TRAINING_ENABLED", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 
 def get_effective_artifact_storage_settings() -> tuple[ArtifactStorageSettings, str | None]:

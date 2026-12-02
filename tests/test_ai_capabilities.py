@@ -16,6 +16,7 @@ from ml_project.capabilities.catalog import build_catalog
 from ml_project.capabilities.segmentation import (
     MIN_CANDIDATES,
     segment_candidates,
+    training_readiness,
 )
 from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.feature_extraction import build_training_dataset
@@ -187,6 +188,45 @@ def test_segmentation_blocked_below_minimum(db, seeded):
     with pytest.raises(CapabilityUnavailable) as error:
         segment_candidates(list(candidates))
     assert "at least" in str(error.value)
+
+
+def test_segmentation_readiness_uses_profiles_and_workspace_scoped_fingerprint(db, seeded):
+    candidates = db.scalars(
+        select(Candidate)
+        .where(Candidate.workspace_id == seeded["workspace"].id)
+        .order_by(Candidate.id)
+    ).all()
+
+    readiness = training_readiness(
+        list(candidates), workspace_id=seeded["workspace"].id
+    )
+    reordered = training_readiness(
+        list(reversed(candidates)), workspace_id=seeded["workspace"].id
+    )
+    other_workspace = training_readiness(
+        list(candidates), workspace_id="00000000-0000-0000-0000-000000000001"
+    )
+
+    assert readiness["eligible"] is True
+    assert readiness["eligible_candidates"] == len(candidates)
+    assert readiness["eligible_pairs"] == readiness["required_pairs"] == 0
+    assert readiness["dataset_fingerprint"] == reordered["dataset_fingerprint"]
+    assert readiness["dataset_fingerprint"] != other_workspace["dataset_fingerprint"]
+
+
+def test_segmentation_readiness_blocks_too_few_usable_profiles(db, seeded):
+    candidates = db.scalars(
+        select(Candidate)
+        .where(Candidate.workspace_id == seeded["workspace"].id)
+        .order_by(Candidate.id)
+        .limit(MIN_CANDIDATES - 1)
+    ).all()
+
+    readiness = training_readiness(list(candidates), workspace_id=seeded["workspace"].id)
+
+    assert readiness["eligible"] is False
+    assert readiness["eligible_candidates"] == MIN_CANDIDATES - 1
+    assert "usable workspace profiles" in readiness["reason"]
 
 
 def test_suitability_unavailable_without_registered_snapshot(db, seeded, tmp_path):
@@ -555,3 +595,21 @@ def test_catalog_covers_all_five_capabilities(db, seeded, tmp_path):
     # current eligible dataset so a stale-looking count cannot be misread.
     assert catalog["dataset"]["last_successful_training"]["rows_fitted"] == 9
     assert catalog["dataset"]["current"]["eligible_pairs"] == 9
+    readiness = {
+        capability["key"]: capability["details"]["training_readiness"]
+        for capability in catalog["capabilities"]
+        if capability["key"] in {"suitability", "ranking", "segmentation"}
+    }
+    assert readiness["suitability"]["eligible_pairs"] == 9
+    assert readiness["suitability"]["required_pairs"] == 10
+    assert readiness["suitability"]["eligible_jobs"] == 3
+    assert readiness["suitability"]["required_jobs"] == 2
+    assert readiness["suitability"]["can_train_now"] is False
+    assert readiness["ranking"]["required_jobs"] == ranking.MIN_TOTAL_JOB_GROUPS
+    assert readiness["ranking"]["required_pairs"] > readiness["ranking"]["eligible_pairs"]
+    assert readiness["ranking"]["can_train_now"] is False
+    assert readiness["segmentation"]["eligible_candidates"] >= MIN_CANDIDATES
+    assert readiness["segmentation"]["required_candidates"] == MIN_CANDIDATES
+    assert readiness["segmentation"]["eligible_pairs"] == 0
+    assert readiness["segmentation"]["required_pairs"] == 0
+    assert readiness["segmentation"]["can_train_now"] is False

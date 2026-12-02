@@ -268,8 +268,10 @@ predictions:
 The experimental surface is read-only and workspace-authorized. It never rejects,
 shortlists, hires, or otherwise makes a final recruitment decision. See
 [`docs/ML_ARCHITECTURE.md`](docs/ML_ARCHITECTURE.md),
-[`docs/ML_CAPABILITY_SPECIFICATIONS.md`](docs/ML_CAPABILITY_SPECIFICATIONS.md), and
-[`docs/ML_READINESS_AND_LIMITATIONS.md`](docs/ML_READINESS_AND_LIMITATIONS.md).
+[`docs/ML_CAPABILITY_SPECIFICATIONS.md`](docs/ML_CAPABILITY_SPECIFICATIONS.md),
+[`docs/ML_READINESS_AND_LIMITATIONS.md`](docs/ML_READINESS_AND_LIMITATIONS.md), and
+[`docs/DEPLOYMENT_ENVIRONMENT_VARIABLES.md`](docs/DEPLOYMENT_ENVIRONMENT_VARIABLES.md)
+for the environment variable names each Vercel project needs.
 
 ## Candidate evaluation
 
@@ -684,6 +686,44 @@ Install the development extra first, then run:
 ```
 
 The pytest suite covers API and service behavior, authentication and authorization, matching and matching signals, evaluations and audit records, candidate/job assignment, shortlists, CSV migration, configuration, and database behavior. Tests requiring a real PostgreSQL service are grouped under `tests/postgres/`.
+
+### PostgreSQL integration tests
+
+PostgreSQL integration tests use a dedicated local database named
+`apex_recruit_test_local`. Do not point them at the development database, a Neon
+database, or either of the older test-named databases. The test fixture rejects
+unapproved database names and remote hosts, verifies the connected server's
+loopback address, port, database, and role before migrations, and never drops or
+resets a database.
+
+Create a dedicated login role and an empty database using a trusted local
+PostgreSQL administrator connection (the example password is a placeholder):
+
+```sql
+CREATE ROLE apex_recruit_test_user LOGIN PASSWORD '<unique-local-test-password>';
+CREATE DATABASE apex_recruit_test_local OWNER apex_recruit_test_user;
+```
+
+Create the ignored root `.env.test` file (never put these credentials in `.env`
+or a tracked file) with the dedicated connection URL. URL-encode any special
+characters in the password:
+
+```dotenv
+TEST_DATABASE_URL=postgresql+psycopg://apex_recruit_test_user:<unique-local-test-password>@localhost:1234/apex_recruit_test_local
+```
+
+Run the integration tests from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/postgres -q
+```
+
+Before the suite runs, its session fixture verifies the configured server and
+applies the real Alembic migrations through `head`; repeated runs only apply
+pending migrations. Ordinary API tests roll back their test transactions, and
+the concurrency tests use explicit cleanup. The fixture temporarily directs
+`DATABASE_URL` to the validated test URL for the test process, so application
+code cannot silently connect to the development database.
 
 ### Frontend
 

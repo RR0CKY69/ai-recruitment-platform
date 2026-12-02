@@ -952,3 +952,87 @@ class DashboardOverviewResponse(BaseModel):
     recent_activity: list[DashboardRecentActivityResponse]
     ai_capabilities: list[CapabilityStatusResponse]
     dataset: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Durable ML training jobs
+# ---------------------------------------------------------------------------
+
+
+class TrainingJobSubmitRequest(BaseModel):
+    """Request to submit one model for durable (asynchronous) training."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID
+    model_type: Literal["suitability", "ranking", "segmentation"]
+
+    @field_validator("model_type")
+    @classmethod
+    def non_blank_model_type(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("model_type cannot be blank.")
+        return stripped
+
+
+class TrainingJobSubmitAllRequest(BaseModel):
+    """Request to submit every eligible model for durable training."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID
+
+
+class TrainingJobResponse(BaseModel):
+    """Durable training job record, workspace-scoped."""
+
+    id: UUID
+    workspace_id: UUID
+    requested_by_id: UUID
+    model_type: str
+    dataset_fingerprint: str
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+    created_at: datetime
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    artifact_reference: str | None = None
+    retry_count: int = 0
+    error_details: str | None = None
+
+
+class TrainingJobSubmitResponse(BaseModel):
+    """Immediate response to a training submission: the job id and status."""
+
+    job_id: UUID
+    status: Literal["queued", "running", "succeeded", "failed", "cancelled"]
+
+
+class TrainingJobListResponse(BaseModel):
+    """Workspace-scoped training history."""
+
+    jobs: list[TrainingJobResponse]
+
+
+class ModelTrainingReadinessResponse(BaseModel):
+    """Readiness to durably train one model type in a workspace."""
+
+    model_type: str
+    eligible: bool
+    can_train_now: bool
+    blockers: list[str] = Field(default_factory=list)
+    reason: str
+    dataset_fingerprint: str | None = None
+    eligible_jobs: int = 0
+    eligible_pairs: int = 0
+    required_jobs: int = 0
+    required_pairs: int = 0
+
+
+class TrainingReadinessResponse(BaseModel):
+    """Current model readiness for every trainable model type in a workspace."""
+
+    workspace_id: UUID
+    durable_training_available: bool
+    models: list[ModelTrainingReadinessResponse]

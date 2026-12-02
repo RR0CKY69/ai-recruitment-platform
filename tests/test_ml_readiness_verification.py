@@ -130,8 +130,8 @@ def test_three_gates_are_independent(db):
 # ---------------------------------------------------------------------------
 
 
-def test_retraining_availability_mirrors_actual_gate_below_30_jobs(db, tmp_path):
-    """9 eligible jobs is enough for suitability: gate, CLI and response agree."""
+def test_training_availability_reports_missing_durable_execution_below_30_jobs(db, tmp_path):
+    """Data can satisfy suitability while durable training remains unavailable."""
     _reviewer, workspace = _seeded_workspace(db, jobs=9)
     dataset = build_training_dataset(db, workspace_id=workspace.id)
     eligibility = training_eligibility(dataset)
@@ -140,13 +140,13 @@ def test_retraining_availability_mirrors_actual_gate_below_30_jobs(db, tmp_path)
     assert eligibility["job_groups"] == 9
     assert eligibility["job_groups"] < time_to_hire.MIN_TRAINABLE_JOBS
     assert eligibility["eligible"] is True
-    # The readiness response must say exactly what the gate says.
-    assert info["retraining"]["available"] is True
-    assert info["retraining"]["available"] is eligibility["eligible"]
-    assert info["retraining"]["blockers"] == eligibility["blockers"] == []
+    assert eligibility["blockers"] == []
+    assert info["retraining"]["available"] is False
+    assert info["retraining"]["training_supported"] is False
+    assert any("background worker" in blocker for blocker in info["retraining"]["blockers"])
     assert info["retraining"]["is_automatic"] is False
 
-    # And a run really can start (it is the same gate, not a UI-only bypass).
+    # The legacy synchronous operation still uses the model-specific data gate.
     result = retrain_suitability(
         db, workspace_id=workspace.id, registry_root=tmp_path / "registry"
     )
@@ -154,7 +154,7 @@ def test_retraining_availability_mirrors_actual_gate_below_30_jobs(db, tmp_path)
     assert result["eligibility"]["eligible"] is True
 
 
-def test_availability_is_false_exactly_when_gate_blocks(db, tmp_path):
+def test_training_availability_reports_both_data_and_infrastructure_blockers(db, tmp_path):
     reviewer, workspace = _make_workspace(db, "one-job")
     _add_eligible_job(db, workspace, reviewer, index=0)
     db.commit()
@@ -165,7 +165,8 @@ def test_availability_is_false_exactly_when_gate_blocks(db, tmp_path):
 
     assert eligibility["eligible"] is False
     assert info["retraining"]["available"] is False
-    assert info["retraining"]["blockers"] == eligibility["blockers"]
+    assert all(blocker in info["retraining"]["blockers"] for blocker in eligibility["blockers"])
+    assert any("background worker" in blocker for blocker in info["retraining"]["blockers"])
     with pytest.raises(RetrainingNotEligible):
         retrain_suitability(
             db, workspace_id=workspace.id, registry_root=tmp_path / "registry"
@@ -179,7 +180,9 @@ def test_catalog_suitability_status_does_not_claim_a_30_job_requirement(db, tmp_
     suit = next(c for c in catalog["capabilities"] if c["key"] == "suitability")
     dataset = catalog["dataset"]
 
-    assert dataset["retraining"]["available"] is True
+    assert dataset["retraining"]["available"] is False
+    assert dataset["retraining"]["training_supported"] is False
+    assert any("background worker" in blocker for blocker in dataset["retraining"]["blockers"])
     assert dataset["eligibility"]["minimums"] == DOCUMENTED_SUITABILITY_GATE
     haystack = " ".join(
         [suit["method"], suit["integration"], *suit["limitations"]]

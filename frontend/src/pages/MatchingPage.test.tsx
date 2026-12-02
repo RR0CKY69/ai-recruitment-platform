@@ -267,6 +267,23 @@ test('renders the redesigned Additional ML capability cards', async () => {
   expect(screen.getByText('Time-to-Hire Prediction')).toBeInTheDocument()
   expect(screen.queryByRole('region', { name: 'Model output' })).not.toBeInTheDocument()
 })
+
+test('keeps TF-IDF matching usable when capability readiness fails', async () => {
+  mockWorkspaceReads()
+  const base = vi.mocked(apiClient.get).getMockImplementation()!
+  vi.mocked(apiClient.get).mockImplementation(async (url, config) => {
+    if (url === '/matching/capabilities') throw new Error('capability service unavailable')
+    return base(url, config)
+  })
+
+  wrap()
+
+  expect(await screen.findByRole('heading', { name: 'Recruitment matching' })).toBeInTheDocument()
+  expect(await screen.findByText('Could not load ML capability status')).toBeInTheDocument()
+  await selectJob()
+  expect(screen.getAllByText('Alice').length).toBeGreaterThan(0)
+  expect(screen.getAllByText('80%').length).toBeGreaterThan(0)
+})
 test('selects a valid job from the ?job= parameter on load', async () => {
   mockWorkspaceReads()
   wrap('/matching?job=j1')

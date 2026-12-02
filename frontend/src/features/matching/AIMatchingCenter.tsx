@@ -1,19 +1,23 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import { Brain, Clock, Layers, ListOrdered, Scale } from 'lucide-react'
 import {
   fetchCapabilities,
-  fetchRankingReadiness,
   fetchSegmentation,
   fetchTimeToHireAnalytics,
   predictSuitability,
   rankCandidates,
-  retrainSuitability,
+  type ModelTrainingReadiness,
 } from './aiApi'
+import {
+  submitModelTraining,
+  type SubmitTrainingResponse,
+} from '../ml-models/api'
 import SuitabilityPanel from './SuitabilityPanel'
 import RankingPanel from './RankingPanel'
 import SegmentationPanel from './SegmentationPanel'
+import DatasetTrainingPanel from './DatasetTrainingPanel'
 import { EmptyState, ErrorState, LoadingState } from '../../components/shared/Primitives'
 
 type OutputId = 'suitability' | 'ranking' | 'segmentation'
@@ -49,8 +53,8 @@ const MODEL_CARDS = [
   {
     id: 'ranking' as OutputId,
     name: 'Candidate Ranking',
-    algorithm: 'Random Forest · HistGradientBoosting',
-    description: 'Rank candidates by predicted relevance to a selected job.',
+    algorithm: 'Heuristic from suitability scores (no trained ranker)',
+    description: 'Order candidates by experimental suitability scores; RF and HGB are not registered.',
   },
   {
     id: 'segmentation' as OutputId,
@@ -69,24 +73,40 @@ export default function AIMatchingCenter({
   jobId: string
   job?: { title: string } | null
 }) {
-  const queryClient = useQueryClient()
   const [activeOutputId, setActiveOutputId] = useState<OutputId | null>(null)
   const [activeRunAt, setActiveRunAt] = useState<string | null>(null)
-  const [trainFeedback, setTrainFeedback] = useState<string | null>(null)
+  const [trainingJobs, setTrainingJobs] = useState<Record<string, { jobId: string; status: string }>>(
+    {}
+  )
 
   useEffect(() => {
     setActiveOutputId(null)
     setActiveRunAt(null)
   }, [wsId, jobId])
 
+  const submitTraining = async (modelType: string) => {
+    if (!wsId) return
+    try {
+      const result: SubmitTrainingResponse = await submitModelTraining(wsId, modelType as any)
+      setTrainingJobs((prev) => ({
+        ...prev,
+        [modelType]: { jobId: result.job_id, status: result.status },
+      }))
+      return result
+    } catch (error: any) {
+      setTrainingJobs((prev) => ({
+        ...prev,
+        [modelType]: {
+          jobId: '',
+          status: error?.response?.data?.detail || error?.message || 'failed',
+        },
+      }))
+    }
+  }
+
   const catalogQuery = useQuery({
     queryKey: ['ai-capabilities', wsId],
     queryFn: () => fetchCapabilities(wsId),
-    enabled: !!wsId,
-  })
-  const rankingReadinessQuery = useQuery({
-    queryKey: ['ai-ranking-readiness', wsId],
-    queryFn: () => fetchRankingReadiness(wsId),
     enabled: !!wsId,
   })
   const timeToHireQuery = useQuery({
@@ -107,24 +127,15 @@ export default function AIMatchingCenter({
     mutationFn: () => fetchSegmentation(wsId),
     onSuccess: () => setActiveRunAt(new Date().toISOString()),
   })
-  const retrain = useMutation({
-    mutationFn: () => retrainSuitability(wsId),
-    onMutate: () => setTrainFeedback(null),
-    onSuccess: data => {
-      setTrainFeedback(
-        `Suitability training complete — ${data.model_version_id}. Experimental snapshot only; production serving is unchanged.`,
-      )
-      void queryClient.invalidateQueries({ queryKey: ['ai-capabilities', wsId] })
-    },
-  })
-
   const capabilities = catalogQuery.data?.capabilities ?? []
-  const suitabilityCapability = capabilities.find(capability => capability.key === 'suitability')
+  const capabilityFor = (id: OutputId) => capabilities.find(capability => capability.key === id)
+  const readinessFor = (id: OutputId) =>
+    capabilityFor(id)?.details.training_readiness as ModelTrainingReadiness | undefined
+  const suitabilityCapability = capabilityFor('suitability')
   const suitabilityAvailable =
     suitabilityCapability?.state === 'experimental' ||
     suitabilityCapability?.state === 'available'
-  const segmentationReady = (catalogQuery.data?.dataset?.current.eligible_pairs ?? 0) >= 12
-  const rankingReady = rankingReadinessQuery.data?.feasible_now === true
+  const segmentationReady = readinessFor('segmentation')?.eligible === true
 
   const runModel = (id: OutputId) => {
     setActiveOutputId(id)
@@ -143,8 +154,6 @@ export default function AIMatchingCenter({
           ? segmentation
           : null
   const dataset = catalogQuery.data?.dataset
-  const trainAllEligible =
-    !!dataset?.eligibility?.eligible && !retrain.isPending
 
   return (
     <section className="matching-ai-capabilities" aria-label="AI Matching Capabilities">
@@ -164,91 +173,111 @@ export default function AIMatchingCenter({
         />
       )}
 
-      {dataset && (
-        <section className="mt-6 rounded-xl border border-slate-800 bg-slate-900/50 p-4" aria-label="Training dataset availability">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-100">Training Dataset and Model Training</h2>
-            <span className="status-pill neutral">{dataset.current.dataset_fingerprint.slice(0, 12) || '—'} fingerprint</span>
-          </div>
-          <dl className="mt-3 grid gap-3 text-xs text-slate-300 sm:grid-cols-2 lg:grid-cols-4">
-            <div><dt className="text-slate-500">Eligible jobs</dt><dd data-testid="eligible-jobs">{dataset.current.eligible_jobs} / {dataset.eligibility.minimums.job_groups} required</dd></div>
-            <div><dt className="text-slate-500">Eligible candidates</dt><dd>{dataset.current.eligible_job_ids.length}</dd></div>
-            <div><dt className="text-slate-500">Eligible reviewed pairs</dt><dd data-testid="eligible-pairs">{dataset.eligibility.pairs}</dd></div>
-            <div><dt className="text-slate-500">Additional pairs required</dt><dd>{Math.max(0, dataset.eligibility.minimums.pairs - dataset.eligibility.pairs)}</dd></div>
-            {dataset.last_successful_training && (
-              <>
-                <div><dt className="text-slate-500">Jobs used in last training</dt><dd data-testid="last-training-jobs">{dataset.last_successful_training.jobs_in_training ?? '—'}</dd></div>
-                <div><dt className="text-slate-500">Pairs used in last training</dt><dd data-testid="last-training-pairs">{dataset.last_successful_training.rows_fitted ?? '—'}</dd></div>
-              </>
-            )}
-          </dl>
-          <div className="mt-3">
-            <button
-              type="button"
-              className="button-secondary"
-              disabled={!trainAllEligible}
-              onClick={() => retrain.mutate()}
-            >
-              {retrain.isPending ? 'Training eligibility models…' : 'Train All Eligible Models'}
-            </button>
-            {dataset.eligibility.blockers.length > 0 && (
-              <p className="mt-2 text-xs text-amber-200">{dataset.eligibility.blockers.join('; ')}</p>
-            )}
-            {trainFeedback && <p role="status" className="mt-2 text-sm text-emerald-200">{trainFeedback}</p>}
-            {retrain.isError && (
-              <p role="alert" className="mt-2 text-sm text-red-300">
-                {detailMessage(retrain.error, 'Training could not be completed.')}
-              </p>
-            )}
-          </div>
-        </section>
-      )}
+      {dataset && <DatasetTrainingPanel dataset={dataset} />}
 
       {capabilities.length > 0 && (
-        <div className="matching-capabilities-grid mt-6" aria-label="Individual ML model cards">
+        <div className="matching-capabilities-grid" aria-label="Individual ML model cards">
           {MODEL_CARDS.map((model, index) => {
             const isSuitability = model.id === 'suitability'
             const isRanking = model.id === 'ranking'
-            const available = isSuitability ? suitabilityAvailable : isRanking ? rankingReady : segmentationReady
-            const trainingSupported = isSuitability || isRanking
+            const readiness = readinessFor(model.id)
+            const canRun = isSuitability
+              ? suitabilityAvailable
+              : isRanking
+                ? suitabilityAvailable
+                : segmentationReady
+            const statusText = isSuitability
+              ? suitabilityCapability?.state === 'available'
+                ? 'Available'
+                : suitabilityAvailable ? 'Experimental model' : 'Unavailable'
+              : isRanking
+                ? 'Heuristic only'
+                : segmentationReady ? 'On-demand ready' : 'Blocked: insufficient profiles'
+            const readinessStatus = readiness
+              ? readiness.eligible ? 'Dataset eligible' : 'More data needed'
+              : 'Unavailable'
+            const blockingReason = readiness
+              ? readiness.eligible
+                ? readiness.training_unavailable_reason
+                : readiness.reason
+              : null
             return (
               <article key={model.id} className="matching-capability-card" data-testid={`model-card-${model.id}`}>
                 <div className="matching-capability-heading">
-                  <div className="flex items-center gap-2">
-                    {index === 0 ? <Scale size={16} /> : index === 1 ? <ListOrdered size={16} /> : <Layers size={16} />}
-                    <h3 className="text-sm font-semibold text-slate-100">{model.name}</h3>
+                  <div>
+                    {index === 0 ? <Scale size={16} aria-hidden="true" /> : index === 1 ? <ListOrdered size={16} aria-hidden="true" /> : <Layers size={16} aria-hidden="true" />}
+                    <h3>{model.name}</h3>
                   </div>
-                  <span className={`status-pill ${available ? 'success' : 'warning'}`}>
-                    {available ? 'Available' : 'Blocked: insufficient data'}
+                  <span className={`status-pill ${canRun ? 'success' : 'warning'}`}>
+                    {statusText}
                   </span>
                 </div>
                 <p className="matching-capability-purpose">{model.description}</p>
-                <p className="matching-capability-algorithm"><strong>Algorithm:</strong> {model.algorithm}</p>
-                <p className="matching-capability-readiness">
-                  <strong>Training readiness:</strong>{' '}
-                  {isSuitability
-                    ? dataset?.eligibility.eligible ? 'Ready' : 'Not ready'
-                    : isRanking
-                      ? rankingReady ? 'Ready' : rankingReadinessQuery.data?.reason ?? 'Not ready'
-                      : segmentationReady ? 'Ready (candidate population)' : 'At least 12 candidates required'}
-                </p>
+                <div className="matching-capability-algorithm">
+                  <span>Algorithm</span>
+                  <strong>{model.algorithm}</strong>
+                </div>
+                <div className="matching-capability-readiness">
+                  <div className="matching-capability-readiness-head">
+                    <span>Training readiness</span>
+                    <span className={`status-pill ${readiness?.eligible ? 'info' : 'neutral'}`}>
+                      {readinessStatus}
+                    </span>
+                  </div>
+                  {blockingReason && (
+                    <p className="matching-capability-blocker" title={blockingReason}>
+                      {blockingReason}
+                    </p>
+                  )}
+                </div>
+                {readiness && (
+                  <details className="matching-capability-details">
+                    <summary>Dataset details</summary>
+                    <div>
+                      <p>
+                        Eligible / required: {readiness.eligible_jobs} / {readiness.required_jobs} jobs ·{' '}
+                        {readiness.eligible_candidates} / {readiness.required_candidates} candidates ·{' '}
+                        {readiness.eligible_pairs} / {readiness.required_pairs} reviewed pairs
+                      </p>
+                      <p>
+                        Additional: {readiness.additional_jobs_required ?? 0} jobs ·{' '}
+                        {readiness.additional_candidates_required ?? 0} candidates ·{' '}
+                        {readiness.additional_pairs_required ?? 0} pairs
+                      </p>
+                      <p>
+                        Previously used: {readiness.previously_used?.jobs ?? '—'} jobs ·{' '}
+                        {readiness.previously_used?.candidates ?? '—'} candidates ·{' '}
+                        {readiness.previously_used?.pairs ?? '—'} pairs
+                      </p>
+                      <p>Newly eligible pairs: {readiness.newly_eligible_pairs ?? '—'}</p>
+                      <p>{readiness.reason}</p>
+                    </div>
+                  </details>
+                )}
                 <div className="matching-card-actions">
                   <button
                     type="button"
-                    className="button-secondary"
-                    disabled={!jobId || (isSuitability ? !suitabilityAvailable : isRanking ? !rankingReady : !segmentationReady) || activeMutation?.isPending}
+                    className="button-secondary matching-card-button"
+                    disabled={!jobId || !canRun || activeMutation?.isPending}
                     onClick={() => runModel(model.id)}
+                    aria-label={`Run ${model.name}${isRanking ? ' (heuristic)' : ''}`}
                   >
-                    Run {model.name}
+                    Run model
                   </button>
-                  {trainingSupported && (
+                  {readiness?.training_supported === true && (
                     <button
                       type="button"
-                      className="button-secondary"
-                      disabled={!dataset?.eligibility.eligible || retrain.isPending || isRanking}
-                      onClick={() => retrain.mutate()}
+                      className="button-secondary matching-card-button"
+                      disabled={!readiness.can_train_now}
+                      title={readiness.training_unavailable_reason ?? readiness.reason}
+                      aria-label={`Train ${model.name}`}
+                      onClick={() => submitTraining(model.id).then((result) => {
+                        if (result) setActiveRunAt(new Date().toISOString())
+                      })}
                     >
-                      {retrain.isPending ? 'Training…' : `Train ${isSuitability ? 'Suitability' : 'Ranking'} Model`}
+                      {trainingJobs[model.id]?.jobId && trainingJobs[model.id].status === 'running'
+                        ? 'Running…'
+                        : 'Train'}
                     </button>
                   )}
                 </div>
@@ -257,21 +286,27 @@ export default function AIMatchingCenter({
           })}
 
           <article className="matching-capability-card" data-testid="model-card-semantic">
-            <div className="matching-capability-heading"><div className="flex items-center gap-2"><Brain size={16} /><h3>Semantic Resume Matching</h3></div><span className="status-pill neutral">Unavailable</span></div>
+            <div className="matching-capability-heading"><div><Brain size={16} aria-hidden="true" /><h3>Semantic Resume Matching</h3></div><span className="status-pill neutral">Unavailable</span></div>
             <p className="matching-capability-purpose">Semantic candidate-job matching.</p>
-            <p className="matching-capability-algorithm"><strong>Algorithm:</strong> Not provisioned</p>
-            <p className="matching-capability-readiness">Unavailable until dependency, weights, implementation, and valid evaluation are present.</p>
-            <div className="matching-card-actions"><button type="button" className="button-secondary" disabled>Run Semantic Matching</button></div>
+            <div className="matching-capability-algorithm"><span>Algorithm</span><strong>Not provisioned</strong></div>
+            <div className="matching-capability-readiness">
+              <div className="matching-capability-readiness-head"><span>Training readiness</span><span className="status-pill neutral">Unavailable</span></div>
+              <p className="matching-capability-blocker">Required model dependencies and evaluation are not provisioned.</p>
+            </div>
+            <div className="matching-card-actions"><button type="button" className="button-secondary matching-card-button" aria-label="Run Semantic Matching" disabled>Unavailable</button></div>
           </article>
 
           <article className="matching-capability-card" data-testid="model-card-time-to-hire">
-            <div className="matching-capability-heading"><div className="flex items-center gap-2"><Clock size={16} /><h3>Time-to-Hire Prediction</h3></div><span className="status-pill neutral">Unavailable</span></div>
+            <div className="matching-capability-heading"><div><Clock size={16} aria-hidden="true" /><h3>Time-to-Hire Prediction</h3></div><span className="status-pill neutral">Unavailable</span></div>
             <p className="matching-capability-purpose">Predict time-to-hire from complete lifecycle data.</p>
-            <p className="matching-capability-algorithm"><strong>Algorithm:</strong> Predictive model not implemented</p>
-            <p className="matching-capability-readiness">
-              {timeToHireQuery.data?.blockers.join('; ') || 'Requires sufficient complete lifecycle data and validation.'}
-            </p>
-            <div className="matching-card-actions"><button type="button" className="button-secondary" disabled>Run Time-to-Hire Prediction</button></div>
+            <div className="matching-capability-algorithm"><span>Algorithm</span><strong>Not implemented</strong></div>
+            <div className="matching-capability-readiness">
+              <div className="matching-capability-readiness-head"><span>Training readiness</span><span className="status-pill neutral">Unavailable</span></div>
+              <p className="matching-capability-blocker" title={timeToHireQuery.data?.blockers.join('; ')}>
+                {timeToHireQuery.data?.blockers[0] || 'Requires complete lifecycle data and validation.'}
+              </p>
+            </div>
+            <div className="matching-card-actions"><button type="button" className="button-secondary matching-card-button" aria-label="Run Time-to-Hire Prediction" disabled>Unavailable</button></div>
           </article>
         </div>
       )}
@@ -283,6 +318,18 @@ export default function AIMatchingCenter({
             <h3 className="output-card-title">
               {MODEL_CARDS.find(model => model.id === activeOutputId)?.name}
             </h3>
+            <p className="output-card-run-at">
+              Algorithm: {MODEL_CARDS.find(model => model.id === activeOutputId)?.algorithm}
+            </p>
+            <p className="output-card-run-at">
+              Execution status: {activeMutation?.isPending
+                ? 'Running'
+                : activeMutation?.isError
+                  ? 'Failed'
+                  : activeMutation?.data
+                    ? 'Completed'
+                    : 'Queued'}
+            </p>
             {activeRunAt && <p className="output-card-run-at">Executed: {formatDateTime(activeRunAt)}</p>}
           </header>
           <div className="output-card-body">
@@ -296,12 +343,29 @@ export default function AIMatchingCenter({
             ) : activeOutputId === 'suitability' && suitability.data ? (
               <SuitabilityPanel data={suitability.data} jobTitle={job?.title ?? null} />
             ) : activeOutputId === 'ranking' && ranking.data ? (
-              <RankingPanel data={ranking.data} readiness={rankingReadinessQuery.data ?? null} jobTitle={job?.title ?? null} />
+              <RankingPanel data={ranking.data} readiness={null} jobTitle={job?.title ?? null} />
             ) : activeOutputId === 'segmentation' && segmentation.data ? (
               <SegmentationPanel data={segmentation.data} />
             ) : (
               <EmptyState title="No results yet" description="Run this model to view its output." />
             )}
+          </div>
+        </section>
+      )}
+
+      {Object.entries(trainingJobs).length > 0 && (
+        <section className="mt-6" aria-label="Training jobs">
+          <h3 className="matching-training-section-title">Training jobs</h3>
+          <div className="matching-training-job-list">
+            {Object.entries(trainingJobs).map(([modelType, job]) => (
+              <div key={modelType} className="matching-training-job-row">
+                <span>{modelType}</span>
+                <span className={`status-pill ${job.status === 'succeeded' ? 'success' : job.status === 'failed' ? 'error' : 'info'}`}>
+                  {job.status}
+                </span>
+                {job.jobId && <span className="matching-training-job-id">{job.jobId}</span>}
+              </div>
+            ))}
           </div>
         </section>
       )}

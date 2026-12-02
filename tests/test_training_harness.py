@@ -88,6 +88,14 @@ def test_fingerprint_changes_with_data():
     assert dataset_fingerprint(d1) != dataset_fingerprint(d2)
 
 
+def test_fingerprint_is_workspace_scoped():
+    dataset = _dataset([("job-1", 0, _vec())])
+
+    assert dataset_fingerprint(dataset, workspace_id="workspace-a") != dataset_fingerprint(
+        dataset, workspace_id="workspace-b"
+    )
+
+
 def test_three_class_handling():
     rows = []
     for g in [f"job-{i}" for i in range(6)]:

@@ -17,7 +17,9 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities import suitability
@@ -28,7 +30,8 @@ from ml_project.model_registry import (
     RegistryError,
     create_experimental_snapshot,
 )
-from ml_project.training_harness import run_experiment
+from ml_project.models import JobCandidate
+from ml_project.training_harness import dataset_fingerprint, run_experiment
 
 #: Execution floors, not quality or promotion gates. GroupKFold needs at least
 #: two job groups with validation rows, and a multi-class model needs at least
@@ -37,7 +40,7 @@ MIN_TRAINING_PAIRS = 10
 MIN_TRAINING_JOB_GROUPS = 2
 MIN_RELEVANCE_LEVELS = 2
 
-RETRAIN_COMMAND = "python scripts/retrain_suitability.py"
+RETRAIN_COMMAND = "python scripts/retrain_suitability.py --workspace-id <workspace_uuid>"
 
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9._-]+)?$")
 
@@ -116,10 +119,35 @@ def retrain_suitability(
     version: str | None = None,
 ) -> dict[str, Any]:
     """Fit and register a new experimental snapshot, preserving prior ones."""
+    if workspace_id is None:
+        raise RetrainingNotEligible(
+            ["A workspace_id is required; cross-workspace training is not allowed."]
+        )
     dataset = build_training_dataset(session, workspace_id=workspace_id)
     eligibility = training_eligibility(dataset)
     if not eligibility["eligible"]:
         raise RetrainingNotEligible(eligibility["blockers"])
+
+    pair_ids = [UUID(str(value)) for value in dataset.pair_id]
+    candidate_count = int(
+        session.scalar(
+            select(func.count(func.distinct(JobCandidate.candidate_id))).where(
+                JobCandidate.workspace_id == workspace_id,
+                JobCandidate.id.in_(pair_ids),
+            )
+        )
+        or 0
+    )
+    existing = latest_successful_snapshot(registry_root, workspace_id=workspace_id)
+    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
+    legacy_fingerprint = dataset_fingerprint(dataset)
+    if existing and existing.get("dataset_fingerprint") in {
+        fingerprint,
+        legacy_fingerprint,
+    }:
+        raise RetrainingNotEligible(
+            ["The eligible dataset fingerprint has not changed since the last successful run."]
+        )
 
     registry = ModelRegistry(registry_root)
     model_version = version or next_version(registry)
@@ -132,6 +160,7 @@ def retrain_suitability(
         seed=seed,
         experiment_id=run_id,
         output_dir=reports_dir,
+        workspace_id=workspace_id,
     )
     experiment = results["random_forest"]
     aggregate = experiment.aggregate
@@ -156,6 +185,7 @@ def retrain_suitability(
             }
             for label, values in per_class.items()
         },
+        candidates_in_training=candidate_count,
     )
     verification = registry.verify_model_artifact(model_id)
     registry.load_registered_model(model_id)
@@ -219,7 +249,9 @@ def latest_successful_snapshot(
             "registered_at_utc": record.get("registered_at_utc"),
             "rows_fitted": extra.get("rows_fitted"),
             "jobs_in_training": extra.get("jobs_in_training"),
+            "candidates_in_training": extra.get("candidates_in_training"),
             "dataset_fingerprint": record.get("dataset_fingerprint"),
+            "metrics": record.get("metrics", {}),
             "experiment_id": record.get("experiment_id"),
             "is_active_inference_model": str(record.get("version"))
             == suitability.MODEL_VERSION,

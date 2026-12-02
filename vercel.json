@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "framework": null,
+  "builds": [
+    {
+      "src": "api/index.py",
+      "use": "@vercel/python",
+      "config": {
+        "runtime": "python3.11"
+      }
+    }
+  ],
+  "routes": [
+    { "src": "/(.*)", "dest": "api/index.py" }
+  ],
+  "functions": {
+    "api/index.py": {
+      "runtime": "python3.11"
+    }
+  },
+  "daemons": {
+    "ml-training-worker": {
+      "root": ".",
+      "entrypoint": "worker/Dockerfile",
+      "instances": { "iad1": 1 },
+      "terminationGracePeriodSeconds": 50
+    }
+  }
+}

@@ -221,6 +221,11 @@ def train_ranking_experiment(
     Returns a dict with experiment metadata, per-model results, and any
     failures.
     """
+    if workspace_id is None:
+        raise RankingTrainingNotReady(
+            "A workspace_id is required; cross-workspace training is not allowed."
+        )
+
     # Build the eligible training dataset from genuine reviewed labels
     dataset = build_training_dataset(session, workspace_id=workspace_id)
 
@@ -238,7 +243,7 @@ def train_ranking_experiment(
     output_dir = output_dir or EXPERIMENTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    fingerprint = dataset_fingerprint(dataset)
+    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
 
     results: dict[str, Any] = {}
     failures: list[dict[str, str]] = []

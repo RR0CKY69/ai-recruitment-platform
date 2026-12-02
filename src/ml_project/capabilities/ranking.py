@@ -109,6 +109,15 @@ def ranking_readiness(session: Session, workspace_id: Any | None = None) -> dict
         }
     folds_passing = sum(bool(fold["meets_gate"]) for fold in fold_assessment)
     jobs_needed = max(0, MIN_TOTAL_JOB_GROUPS - job_count)
+    additional_coverage_pairs = sum(
+        max(
+            0,
+            MIN_GRADED_PAIRS_PER_JOB - data["pairs"],
+            int(len(data["levels"]) < MIN_GRADED_LEVELS_PER_JOB),
+        )
+        for data in per_job.values()
+    )
+    additional_pairs = additional_coverage_pairs + jobs_needed * MIN_GRADED_PAIRS_PER_JOB
     return {
         "capability": CAPABILITY_KEY,
         "state": "not_trained" if not feasible else "trainable",
@@ -122,8 +131,10 @@ def ranking_readiness(session: Session, workspace_id: Any | None = None) -> dict
         "dataset": {
             "rows": len(dataset.target),
             "jobs": job_count,
-            "fingerprint": dataset_fingerprint(dataset),
+            "fingerprint": dataset_fingerprint(dataset, workspace_id=workspace_id),
         },
+        "additional_pairs_required": additional_pairs,
+        "required_total_pairs": len(dataset.target) + additional_pairs,
         "jobs": per_job_readiness,
         "folds": fold_assessment,
         "folds_passing": folds_passing,
