@@ -1,5 +1,7 @@
 """FastAPI application entry point for the recruitment platform API."""
 
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,6 +19,8 @@ from ml_project.api.routers.shortlists import router as shortlists_router
 from ml_project.api.routers.training import router as training_router
 from ml_project.api.routers.workspaces import router as workspaces_router
 from ml_project.config import get_cors_origins, get_environment, get_jwt_settings
+
+logger = logging.getLogger(__name__)
 
 _production = get_environment() == "production"
 app = FastAPI(
@@ -92,15 +96,32 @@ async def request_validation_error_handler(
 
 
 @app.exception_handler(SQLAlchemyError)
-async def database_error_handler(_request: Request, _error: SQLAlchemyError) -> JSONResponse:
-    """Keep database details out of API responses."""
+async def database_error_handler(
+    request: Request,
+    error: SQLAlchemyError,
+) -> JSONResponse:
+    """Log safe database diagnostics without exposing database details to clients."""
+    original_error = getattr(error, "orig", None)
+    sqlstate = (
+        getattr(original_error, "sqlstate", None)
+        or getattr(original_error, "pgcode", None)
+    )
+
+    logger.error(
+        "Database operation failed: method=%s path=%s error_type=%s "
+        "original_error_type=%s sqlstate=%s",
+        request.method,
+        request.url.path,
+        type(error).__name__,
+        type(original_error).__name__ if original_error else None,
+        sqlstate,
+        exc_info=(type(error), error, error.__traceback__),
+    )
+
     return JSONResponse(
         status_code=500,
         content={"detail": "The database operation could not be completed."},
     )
-
-
-
 @app.on_event("startup")
 def validate_production_jwt_configuration() -> None:
     if get_environment() == "production":
