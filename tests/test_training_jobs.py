@@ -1335,6 +1335,11 @@ def test_vercel_publisher_converts_uuid_idempotency_key_to_string(monkeypatch):
     captured = {}
 
     class FakeQueueClient:
+        def __init__(self, **kwargs):
+            # The publisher must build a real client from explicit kwargs so it
+            # never depends on ambient VERCEL_DEPLOYMENT_ID / region env vars.
+            captured["client_kwargs"] = kwargs
+
         def send(self, topic, payload, *, idempotency_key=None):
             captured["topic"] = topic
             captured["payload"] = payload
@@ -1343,6 +1348,7 @@ def test_vercel_publisher_converts_uuid_idempotency_key_to_string(monkeypatch):
 
     fake_vercel = types.ModuleType("vercel")
     fake_queue = types.ModuleType("vercel.queue")
+    fake_queue.ALL_DEPLOYMENTS = object()
     fake_sync = types.ModuleType("vercel.queue.sync")
     fake_sync.QueueClient = FakeQueueClient
 
@@ -1363,3 +1369,5 @@ def test_vercel_publisher_converts_uuid_idempotency_key_to_string(monkeypatch):
     assert captured["topic"] == "training-jobs"
     assert captured["idempotency_key"] == str(key)
     assert isinstance(captured["idempotency_key"], str)
+    # Region is always explicit: the SDK raises without it on a daemon host.
+    assert captured["client_kwargs"]["region"]

@@ -198,20 +198,17 @@ def submit_training_job(
 
     # Publish to the training queue transactionally (the outbox entry was
     # inserted with the job in the same committed transaction above).
+    # ``publish_outbox_entry`` never raises: a queue-side failure leaves the
+    # durable ``pending`` outbox row for the worker sweep to republish, so the
+    # caller still receives the accepted job instead of a 500 for a job that
+    # already exists and is queued.
     publisher = outbox.get_outbox_publisher()
-    message_id = publisher.publish(
-        topic="training-jobs",
-        payload={
-            "job_id": str(job.id),
-            "model_type": payload.model_type,
-            "workspace_id": str(payload.workspace_id),
-        },
-        idempotency_key=job.id,
+    published, message_id = outbox.publish_outbox_entry(
+        publisher, _entry, reason="submit_training_job"
     )
-    from ml_project.training.repository import mark_outbox_published
-
-    mark_outbox_published(session, _entry, message_id=message_id)
-    session.commit()
+    if published:
+        mark_outbox_published(session, _entry, message_id=message_id)
+        session.commit()
 
     return TrainingJobSubmitResponse(job_id=job.id, status=job.status)
 
@@ -231,7 +228,6 @@ def submit_all_eligible_models(
     durable = is_durable_training_available()
     submitted: list[TrainingJobSubmitResponse] = []
     publisher = outbox.get_outbox_publisher()
-    from ml_project.training.repository import mark_outbox_published
 
     for model_type in TRAINING_MODEL_TYPES:
         readiness = _readiness_for_model_type(
@@ -249,17 +245,12 @@ def submit_all_eligible_models(
             idempotency_key=f"training:{payload.workspace_id}:{model_type}:{uuid.uuid4()}",
         )
         session.commit()
-        message_id = publisher.publish(
-            topic="training-jobs",
-            payload={
-                "job_id": str(job.id),
-                "model_type": model_type,
-                "workspace_id": str(payload.workspace_id),
-            },
-            idempotency_key=job.id,
+        published, message_id = outbox.publish_outbox_entry(
+            publisher, entry, reason=f"submit_all:{model_type}"
         )
-        mark_outbox_published(session, entry, message_id=message_id)
-        session.commit()
+        if published:
+            mark_outbox_published(session, entry, message_id=message_id)
+            session.commit()
         submitted.append(TrainingJobSubmitResponse(job_id=job.id, status=job.status))
     return submitted
 
@@ -318,16 +309,12 @@ def requeue_training_job_endpoint(
     # Publish immediately when possible. A queue outage is not an error: the
     # pending outbox row is durable and the worker sweep publishes it later.
     if entry.status == "pending":
-        try:
-            message_id = outbox.get_outbox_publisher().publish(
-                topic=entry.topic,
-                payload=dict(entry.payload or {}),
-                idempotency_key=entry.idempotency_key,
-            )
+        published, message_id = outbox.publish_outbox_entry(
+            outbox.get_outbox_publisher(), entry, reason="api_requeue"
+        )
+        if published:
             mark_outbox_published(session, entry, message_id=message_id)
             session.commit()
-        except BaseException:  # noqa: BLE001 - durable outbox retries this later
-            session.rollback()
 
     session.refresh(job)
     return TrainingJobSubmitResponse(job_id=job.id, status=job.status)

@@ -21,6 +21,16 @@ from ml_project.models import (
     Workspace,
 )
 
+# ``outbox`` is imported lazily: the ``ml_project.training`` package __init__
+# imports this module first, so a module-level import would be circular.
+
+
+def _outbox_topic() -> str:
+    """Return the configured training topic for new outbox rows."""
+    from ml_project.training.outbox import get_training_topic
+
+    return get_training_topic()
+
 TRAINING_JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
 OUTBOX_STATUSES = frozenset({"pending", "published", "failed"})
 
@@ -85,7 +95,7 @@ def create_training_job_and_outbox(
         aggregate_type="training_job",
         aggregate_id=job.id,
         event_type="job_submitted",
-        topic="training-jobs",
+        topic=_outbox_topic(),
         payload={
             "job_id": str(job.id),
             "model_type": model_type,
@@ -381,7 +391,7 @@ def _insert_requeue_outbox(
         aggregate_type="training_job",
         aggregate_id=job.id,
         event_type=OUTBOX_EVENT_REQUEUED,
-        topic="training-jobs",
+        topic=_outbox_topic(),
         payload={
             "job_id": str(job.id),
             "model_type": job.model_type,

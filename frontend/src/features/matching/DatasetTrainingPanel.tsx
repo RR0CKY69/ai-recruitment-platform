@@ -2,10 +2,38 @@ import type { DatasetAvailability } from './aiApi'
 import {
   submitAllEligibleModels,
   fetchTrainingHistory,
+  fetchTrainingJob,
   type TrainingJob,
   type TrainingJobStatus,
 } from '../ml-models/api'
 import { useCallback, useEffect, useRef, useState } from 'react'
+
+/** Poll interval while a job is queued or running. */
+const POLL_INTERVAL_MS = 3000
+
+/** Terminal states stop polling. */
+const TERMINAL_STATUSES: readonly TrainingJobStatus[] = ['succeeded', 'failed', 'cancelled']
+
+function isTerminal(status: TrainingJobStatus): boolean {
+  return TERMINAL_STATUSES.includes(status)
+}
+
+function statusLabel(status: TrainingJobStatus): string {
+  switch (status) {
+    case 'queued':
+      return 'Queued'
+    case 'running':
+      return 'Running'
+    case 'succeeded':
+      return 'Succeeded'
+    case 'failed':
+      return 'Failed'
+    case 'cancelled':
+      return 'Cancelled'
+    default:
+      return String(status)
+  }
+}
 
 function count(value: number | null | undefined) {
   return value == null ? '—' : String(value)
@@ -56,7 +84,23 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
   const [trainingJobs, setTrainingJobs] = useState<TrainingJobEntry[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  // Workspace this component is currently showing. Late responses for a
+  // previous workspace must never be written into state.
+  const workspaceId = dataset.workspace_id || null
+  const activeWorkspaceRef = useRef<string | null>(workspaceId)
+  useEffect(() => {
+    activeWorkspaceRef.current = workspaceId
+  }, [workspaceId])
+
+  // Track mount state so no state update happens after unmount.
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const toEntry = (job: TrainingJob): TrainingJobEntry => ({
     id: job.id,
@@ -67,35 +111,107 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
     error_details: job.error_details,
   })
 
+  /**
+   * Merge freshly fetched jobs into state by id.
+   *
+   * Job history is owned by the backend (PostgreSQL), so a refresh replaces
+   * the list rather than appending: that keeps history correct across page
+   * reloads instead of relying on in-memory state from the submit click.
+   */
+  const applyJobs = useCallback((jobs: TrainingJob[]) => {
+    if (!mountedRef.current) return
+    setTrainingJobs(jobs.map(toEntry))
+  }, [])
+
   const refreshJobs = useCallback(async () => {
-    if (!dataset.workspace_id) return
+    const ws = activeWorkspaceRef.current
+    if (!ws) return
     try {
-      const jobs = await fetchTrainingHistory(dataset.workspace_id)
-      setTrainingJobs(jobs.map(toEntry))
+      const jobs = await fetchTrainingHistory(ws)
+      // Ignore a response that arrived after the workspace changed.
+      if (activeWorkspaceRef.current !== ws) return
+      applyJobs(jobs)
     } catch {
       // History is best-effort; keep previously observed jobs.
     }
-  }, [dataset.workspace_id])
+  }, [applyJobs])
 
-  // Poll status while at least one job is still in flight.
+  // Load the workspace's job history on mount / workspace change so history
+  // survives a page reload.
   useEffect(() => {
-    const inFlight = trainingJobs.some(
-      (job) => job.status === 'queued' || job.status === 'running'
-    )
-    if (inFlight && !pollRef.current) {
-      pollRef.current = setInterval(refreshJobs, 3000)
+    if (!workspaceId) {
+      setTrainingJobs([])
+      return
     }
-    if (!inFlight && pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
-    }
-    return () => {
-      if (pollRef.current) {
-        clearInterval(pollRef.current)
-        pollRef.current = null
+    setTrainingJobs([])
+    void refreshJobs()
+  }, [workspaceId, refreshJobs])
+
+  // Track which job ids are still in a non-terminal state.
+  const inFlightIds = trainingJobs
+    .filter((job) => !isTerminal(job.status))
+    .map((job) => job.id)
+  const inFlightKey = inFlightIds.join(',')
+
+  // Poll GET /training/jobs/{job_id} for every non-terminal job until it
+  // reaches a terminal state; history is then authoritative from the server.
+  useEffect(() => {
+    if (!workspaceId || inFlightIds.length === 0) return
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+
+    const pollOnce = async () => {
+      for (const jobId of inFlightIds) {
+        if (cancelled) return
+        try {
+          const job = await fetchTrainingJob(workspaceId, jobId)
+          if (cancelled || activeWorkspaceRef.current !== workspaceId) return
+          if (!mountedRef.current) return
+          setTrainingJobs((prev) =>
+            prev.some((entry) => entry.id === job.id)
+              ? prev.map((entry) => (entry.id === job.id ? toEntry(job) : entry))
+              : [...prev, toEntry(job)]
+          )
+          if (isTerminal(job.status)) {
+            // Stop polling this id and reconcile with the server history.
+            void refreshJobs()
+          }
+        } catch (error: any) {
+          const status = error?.response?.status
+          // Permanent client errors (401/403/404) mean this job can no longer be
+          // tracked by polling: stop polling it and surface a meaningful message.
+          // Transient errors (429/5xx/network) keep the previous status and retry.
+          if (status === 401 || status === 403 || status === 404) {
+            setTrainingJobs((prev) =>
+              prev.map((entry) =>
+                entry.id === jobId
+                  ? {
+                      ...entry,
+                      status: 'failed' as const,
+                      error_details: `Training job could not be reached (HTTP ${status}).`,
+                    }
+                  : entry
+              )
+            )
+            continue
+          }
+          // Transient polling error: keep the previous status and retry.
+        }
+      }
+      if (!cancelled) {
+        timer = setTimeout(pollOnce, POLL_INTERVAL_MS)
       }
     }
-  }, [trainingJobs, refreshJobs])
+
+    timer = setTimeout(pollOnce, POLL_INTERVAL_MS)
+    return () => {
+      cancelled = true
+      if (timer) clearTimeout(timer)
+    }
+    // ``inFlightKey`` is the stable identity of the polling set; the array
+    // itself is rebuilt on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId, inFlightKey, refreshJobs])
 
   const handleTrainAll = async () => {
     if (!canTrain || !dataset.workspace_id) return
@@ -103,12 +219,21 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
     setSubmitError(null)
     try {
       const submitted = await submitAllEligibleModels(dataset.workspace_id)
-      const entries: TrainingJobEntry[] = submitted.map((item) => ({
-        id: item.job_id,
-        model_type: 'suitability',
-        status: item.status,
-      }))
-      setTrainingJobs((prev) => [...prev, ...entries])
+      // Show the accepted jobs immediately (queued), then refresh from the
+      // server so the list is authoritative and complete.
+      if (mountedRef.current) {
+        setTrainingJobs((prev) => {
+          const byId = new Map(prev.map((entry) => [entry.id, entry]))
+          for (const item of submitted) {
+            byId.set(item.job_id, {
+              ...(byId.get(item.job_id) ?? { model_type: 'suitability' }),
+              id: item.job_id,
+              status: item.status,
+            })
+          }
+          return Array.from(byId.values())
+        })
+      }
       await refreshJobs()
     } catch (error: any) {
       setSubmitError(
@@ -117,7 +242,7 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
           'Training could not be started.'
       )
     } finally {
-      setSubmitting(false)
+      if (mountedRef.current) setSubmitting(false)
     }
   }
 
@@ -244,7 +369,12 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
                 className="matching-training-job"
               >
                 <span>{job.model_type}</span>
-                <span className={`status-pill ${statusTone(job.status)}`}>{job.status}</span>
+                <span
+                  data-testid={`training-job-status-${job.id}`}
+                  className={`status-pill ${statusTone(job.status)}`}
+                >
+                  {statusLabel(job.status)}
+                </span>
                 {job.status === 'failed' && job.error_details && (
                   <p className="matching-training-error">{job.error_details}</p>
                 )}

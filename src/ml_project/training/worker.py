@@ -19,6 +19,7 @@ Key guarantees:
 from __future__ import annotations
 
 import hashlib
+import logging
 import signal
 import threading
 import time
@@ -68,7 +69,9 @@ DEFAULT_LEASE_DURATION_SECONDS = 300  # 5 minutes
 LEASE_HEARTBEAT_INTERVAL_SECONDS = 60  # refresh heartbeat every 60s while running
 #: How often the worker re-runs lease recovery + outbox publication.
 DEFAULT_SWEEP_INTERVAL_SECONDS = 30.0
-TRAINING_TOPIC = "training-jobs"
+TRAINING_TOPIC = outbox.DEFAULT_TRAINING_TOPIC
+
+logger = logging.getLogger("ml_project.training.worker")
 
 
 @dataclass
@@ -313,7 +316,11 @@ def _refresh_heartbeat_loop(
                     refresh_heartbeat(session, job)
                     session.commit()
         except BaseException:  # noqa: BLE001 - heartbeat failure is non-fatal
-            print("[ml-training-worker] heartbeat refresh failed; will retry next interval")
+            logger.warning(
+                "training.heartbeat_refresh_failed job_id=%s; will retry next interval",
+                job_id,
+                exc_info=True,
+            )
 
 
 def _attempt_has_lease(job: TrainingJob | None) -> bool:
@@ -372,14 +379,37 @@ def process_message(
     payload = message.payload or {}
     job_id_raw = payload.get("job_id")
     workspace_id_raw = payload.get("workspace_id")
+    logger.info(
+        "training.message_received message_id=%s topic=%s delivery_count=%s job_id=%s workspace_id=%s",
+        message.message_id,
+        getattr(message, "topic", None),
+        getattr(message, "delivery_count", None),
+        job_id_raw,
+        workspace_id_raw,
+    )
     if job_id_raw is None:
         # Malformed message: cannot recover, acknowledge to stop redelivery.
+        logger.error(
+            "training.message_malformed message_id=%s topic=%s reason=missing_job_id keys=%s",
+            message.message_id,
+            getattr(message, "topic", None),
+            sorted(payload.keys()),
+        )
         message.acknowledge()
         return
-    job_id = UUID(str(job_id_raw))
-    workspace_id = (
-        UUID(str(workspace_id_raw)) if workspace_id_raw else None
-    )
+    try:
+        job_id = UUID(str(job_id_raw))
+        workspace_id = UUID(str(workspace_id_raw)) if workspace_id_raw else None
+    except (TypeError, ValueError):
+        # A non-UUID job id can never match a row; retrying cannot fix it.
+        logger.error(
+            "training.message_invalid_job_id message_id=%s job_id=%r workspace_id=%r",
+            message.message_id,
+            job_id_raw,
+            workspace_id_raw,
+        )
+        message.acknowledge()
+        return
 
     def _fetch_job(session: Session) -> TrainingJob | None:
         if workspace_id is not None:
@@ -396,11 +426,23 @@ def process_message(
     with session_factory() as session:
         job = _fetch_job(session)
         if job is None:
+            logger.warning(
+                "training.message_job_not_found message_id=%s job_id=%s workspace_id=%s action=ack",
+                message.message_id,
+                job_id,
+                workspace_id,
+            )
             message.acknowledge()
             return
 
         # Duplicate delivery of an already-terminal job: nothing to do.
         if _terminal(job.status):
+            logger.info(
+                "training.message_duplicate_terminal message_id=%s job_id=%s status=%s action=ack",
+                message.message_id,
+                job_id,
+                job.status,
+            )
             message.acknowledge()
             return
 
@@ -414,6 +456,11 @@ def process_message(
             # in-flight or terminal job.
             job = _fetch_job(session)
             if job is not None and job.status == "running" and is_lease_expired(job):
+                logger.warning(
+                    "training.claim_recovering_expired_lease job_id=%s message_id=%s",
+                    job_id,
+                    message.message_id,
+                )
                 reset_training_job_to_queued(session, job)
                 session.commit()
                 claimed = claim_training_job(session, job_id)
@@ -427,9 +474,30 @@ def process_message(
                     # drop this message: the per-job lease (not the queue
                     # message) owns recovery, and leaving it unacknowledged lets
                     # the queue redeliver it without disturbing active work.
+                    logger.info(
+                        "training.claim_lost_to_active_lease job_id=%s message_id=%s status=%s action=leave_unacked",
+                        job_id,
+                        message.message_id,
+                        job.status if job is not None else None,
+                    )
                     return
+                logger.info(
+                    "training.claim_declined job_id=%s message_id=%s status=%s action=ack",
+                    job_id,
+                    message.message_id,
+                    job.status if job is not None else None,
+                )
                 message.acknowledge()
                 return
+
+        logger.info(
+            "training.claim_succeeded job_id=%s message_id=%s model_type=%s workspace_id=%s retry_count=%s",
+            job_id,
+            message.message_id,
+            claimed.model_type,
+            claimed.workspace_id,
+            claimed.retry_count,
+        )
 
         # Start heartbeat refresh for the duration of training.
         stop_heartbeat = threading.Event()
@@ -441,10 +509,28 @@ def process_message(
         heartbeat_thread.start()
 
         try:
+            logger.info(
+                "training.run_started job_id=%s model_type=%s workspace_id=%s",
+                job_id,
+                claimed.model_type,
+                claimed.workspace_id,
+            )
+            started = time.monotonic()
             result = run_training(claimed, session)
+            elapsed = time.monotonic() - started
+            logger.info(
+                "training.artifact_uploaded job_id=%s artifact_reference=%s model_version_id=%s",
+                job_id,
+                result.artifact_reference,
+                result.model_version_id,
+            )
             # Do not let a late success overwrite a state another attempt set
             # after this attempt's lease expired (lease-based fencing).
             if not _in_use(session):
+                logger.warning(
+                    "training.success_discarded job_id=%s reason=lease_lost action=no_write",
+                    job_id,
+                )
                 session.rollback()
                 return
             complete_training_job(
@@ -454,12 +540,24 @@ def process_message(
                 artifact_reference=result.artifact_reference,
             )
             session.commit()
+            logger.info(
+                "training.run_succeeded job_id=%s model_type=%s elapsed_seconds=%.2f artifact_reference=%s",
+                job_id,
+                result.model_type,
+                elapsed,
+                result.artifact_reference,
+            )
         except BaseException as exc:  # noqa: BLE001 - durably record failures
             # Never leave the session in a failed transaction for the next use.
             session.rollback()
             if not _in_use(session):
                 # This attempt lost its lease; another attempt owns the job now.
                 # Do not overwrite its state or bump somebody else's retry count.
+                logger.warning(
+                    "training.failure_discarded job_id=%s reason=lease_lost error_type=%s",
+                    job_id,
+                    type(exc).__name__,
+                )
                 return
             job = _fetch_job(session)
             if job is None:
@@ -475,11 +573,35 @@ def process_message(
                 max_retries=max_retries,
             )
             session.commit()
-            if attempt_retry_count > max_retries:
+            will_retry = attempt_retry_count <= max_retries
+            logger.error(
+                "training.run_failed job_id=%s message_id=%s attempt=%s max_retries=%s retry=%s status=%s error_type=%s error=%s",
+                job_id,
+                message.message_id,
+                attempt_retry_count,
+                max_retries,
+                will_retry,
+                job.status,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            if will_retry:
+                # Leave the message unacknowledged so the queue redelivers it
+                # after the visibility timeout and the job is attempted again.
+                logger.info(
+                    "training.retry_scheduled job_id=%s attempt=%s action=leave_unacked",
+                    job_id,
+                    attempt_retry_count,
+                )
+            else:
                 # Retries exhausted: the failure is terminal, acknowledge.
+                logger.info(
+                    "training.retries_exhausted job_id=%s attempts=%s action=ack",
+                    job_id,
+                    attempt_retry_count,
+                )
                 message.acknowledge()
-            # Otherwise leave the message unacknowledged so the queue redelivers
-            # it after the visibility timeout and the job is attempted again.
             return
         finally:
             stop_heartbeat.set()
@@ -487,6 +609,11 @@ def process_message(
 
         # Success was committed durably: acknowledge exactly once here.
         message.acknowledge()
+        logger.info(
+            "training.message_acknowledged job_id=%s message_id=%s outcome=succeeded",
+            job_id,
+            message.message_id,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -521,13 +648,26 @@ def recover_unpublished_outbox(
     published = 0
     with session_factory() as session:
         entries = list_pending_outbox(session)
+        if entries:
+            logger.info("training.outbox_sweep_start pending=%s", len(entries))
         for entry in entries:
             job = session.get(TrainingJob, entry.aggregate_id)
             if job is None or job.status in _TERMINAL_STATUSES:
                 mark_outbox_published(session, entry, message_id=None)
                 session.commit()
+                logger.info(
+                    "training.outbox_retired outbox_id=%s job_id=%s job_status=%s reason=terminal_or_missing",
+                    entry.id,
+                    entry.aggregate_id,
+                    job.status if job is not None else None,
+                )
                 continue
             if job.status == "running" and not is_lease_expired(job):
+                logger.debug(
+                    "training.outbox_skipped outbox_id=%s job_id=%s reason=valid_lease",
+                    entry.id,
+                    entry.aggregate_id,
+                )
                 continue
             try:
                 message_id = publisher.publish(
@@ -538,18 +678,38 @@ def recover_unpublished_outbox(
                 mark_outbox_published(session, entry, message_id=message_id)
                 session.commit()
                 published += 1
+                logger.info(
+                    "training.outbox_published outbox_id=%s job_id=%s topic=%s message_id=%s reason=sweep",
+                    entry.id,
+                    entry.aggregate_id,
+                    entry.topic,
+                    message_id,
+                )
             except BaseException as exc:  # noqa: BLE001 - keep trying remaining entries
                 try:
                     session.rollback()
                 except BaseException:  # noqa: BLE001 - rollback is best-effort
-                    print(f"[ml-training-worker] rollback failed for outbox {entry.id}")
+                    logger.warning(
+                        "training.outbox_rollback_failed outbox_id=%s", entry.id, exc_info=True
+                    )
                 try:
                     bump_outbox_attempts(session, entry, error=str(exc))
                     session.commit()
                 except BaseException:  # noqa: BLE001 - diagnostics only
-                    print(
-                        f"[ml-training-worker] could not record outbox failure {entry.id}"
+                    logger.warning(
+                        "training.outbox_attempt_record_failed outbox_id=%s",
+                        entry.id,
+                        exc_info=True,
                     )
+                logger.error(
+                    "training.outbox_publish_failed outbox_id=%s job_id=%s topic=%s error_type=%s error=%s",
+                    entry.id,
+                    entry.aggregate_id,
+                    entry.topic,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
     return published
 
 
@@ -579,6 +739,7 @@ class Worker:
         self.shutdown = threading.Event()
         self._processed = 0
         self._errors = 0
+        self._poll_errors = 0
         self._last_sweep: float = 0.0
 
     def _install_signal_handlers(self) -> None:
@@ -603,12 +764,18 @@ class Worker:
         with self.session_factory() as session:
             stale = requeue_expired_jobs(session)
             session.commit()
-        try:
-            recover_unpublished_outbox(self.session_factory)
-        except BaseException:  # noqa: BLE001 - queue unavailable at startup
-            print("[ml-training-worker] outbox recovery deferred; queue unavailable")
         if stale:
-            print(f"[ml-training-worker] requeued {len(stale)} stalled job(s)")
+            logger.warning("training.requeued_stalled_jobs count=%s", len(stale))
+        try:
+            published = recover_unpublished_outbox(self.session_factory)
+            logger.info("training.startup_outbox_recovery published=%s", published)
+        except BaseException as exc:  # noqa: BLE001 - queue unavailable at startup
+            logger.error(
+                "training.startup_outbox_recovery_failed error_type=%s error=%s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
 
     def sweep(self) -> int:
         """Periodic recovery: requeue expired jobs, then publish pending outbox.
@@ -621,15 +788,46 @@ class Worker:
             session.commit()
         try:
             return recover_unpublished_outbox(self.session_factory)
-        except BaseException:  # noqa: BLE001 - queue unavailable; retry next sweep
-            print("[ml-training-worker] outbox sweep deferred; queue unavailable")
+        except BaseException as exc:  # noqa: BLE001 - queue unavailable; retry next sweep
+            logger.error(
+                "training.outbox_sweep_failed error_type=%s error=%s",
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             return 0
+
+    def _poll(self) -> list[outbox.QueuedMessage]:
+        """Poll the queue, isolating transport/configuration failures.
+
+        ``poll`` used to be called unguarded inside :meth:`run_once`, so any
+        queue-side error propagated out of the loop and killed the daemon —
+        which is exactly what a missing ``VERCEL_DEPLOYMENT_ID`` did. The error
+        is now logged with its type so a misconfiguration is visible in the
+        daemon logs instead of presenting as a silent, idle worker.
+        """
+        try:
+            return self.consumer.poll(limit=5)
+        except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
+            self._poll_errors += 1
+            # Log the first failure at error level, then throttle repeats so a
+            # sustained outage does not flood the daemon log.
+            if self._poll_errors <= 3 or self._poll_errors % 60 == 0:
+                logger.error(
+                    "training.queue_poll_failed attempt=%s error_type=%s error=%s",
+                    self._poll_errors,
+                    type(exc).__name__,
+                    exc,
+                    exc_info=self._poll_errors <= 3,
+                )
+            return []
 
     def run_once(self) -> bool:
         """Poll for and process a single message. Returns True if a message was handled."""
-        messages = self.consumer.poll(limit=5)
+        messages = self._poll()
         if not messages:
             return False
+        logger.info("training.queue_batch_received count=%s", len(messages))
         for message in messages:
             if self.shutdown.is_set():
                 break
@@ -638,35 +836,53 @@ class Worker:
                 self._processed += 1
             except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
                 self._errors += 1
-                print(f"[ml-training-worker] error processing {message.message_id}: {exc}")
-                try:
-                    message.acknowledge()
-                except BaseException:  # noqa: BLE001 - best-effort ack on error
-                    print(
-                        f"[ml-training-worker] could not acknowledge {message.message_id}"
-                    )
+                logger.error(
+                    "training.message_processing_error message_id=%s job_id=%s error_type=%s error=%s",
+                    message.message_id,
+                    (message.payload or {}).get("job_id"),
+                    type(exc).__name__,
+                    exc,
+                    exc_info=True,
+                )
+                # Do NOT acknowledge: the message must be redelivered so the
+                # job is not stranded in ``queued`` with a published outbox row.
+                # ``process_message`` already acknowledges every state it can
+                # resolve itself, so reaching here means the outcome is unknown.
+                logger.warning(
+                    "training.message_left_unacked message_id=%s reason=unknown_outcome",
+                    message.message_id,
+                )
         return True
 
     def run(self, *, once: bool = False) -> None:
         """Run the worker loop until shutdown is requested."""
         self._install_signal_handlers()
+        logger.info("training.worker_starting config=%s", outbox.describe_queue_configuration())
         self.recover()
-        print(
-            f"[ml-training-worker] started (poll_interval={self.poll_interval}s, "
-            f"max_retries={self.max_retries})"
+        logger.info(
+            "training.worker_started poll_interval=%ss max_retries=%s lease_seconds=%s sweep_interval=%ss topic=%s consumer_group=%s",
+            self.poll_interval,
+            self.max_retries,
+            DEFAULT_LEASE_DURATION_SECONDS,
+            self.sweep_interval,
+            getattr(self.consumer, "topic", outbox.get_training_topic()),
+            getattr(self.consumer, "consumer_group", outbox.get_consumer_group()),
         )
         try:
             while not self.shutdown.is_set():
                 self._maybe_sweep()
                 handled = self.run_once()
                 if not handled:
+                    logger.debug("training.queue_idle poll_interval=%ss", self.poll_interval)
                     self.shutdown.wait(self.poll_interval)
                 if once:
                     break
         finally:
-            print(
-                f"[ml-training-worker] shutting down "
-                f"(processed={self._processed}, errors={self._errors})"
+            logger.info(
+                "training.worker_shutdown processed=%s errors=%s poll_errors=%s",
+                self._processed,
+                self._errors,
+                self._poll_errors,
             )
 
     def _maybe_sweep(self) -> None:
@@ -678,7 +894,36 @@ class Worker:
         self.sweep()
 
 
+def configure_logging(level: int = logging.INFO) -> None:
+    """Configure process logging so every worker line reaches Vercel daemon logs.
+
+    The daemon runs ``worker/entrypoint.py`` directly, where the application's
+    own logging setup is never imported. Without a configured root logger the
+    module loggers fall back to ``lastResort`` (WARNING only, no timestamps),
+    which is why the daemon appeared to emit nothing. Writes go to stderr,
+    which Vercel captures for daemon instances.
+
+    Only log *names*/ids are ever emitted; tokens are never logged.
+    """
+    root = logging.getLogger()
+    if root.handlers:  # already configured by the host
+        root.setLevel(level)
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S%z",
+        )
+    )
+    root.addHandler(handler)
+    root.setLevel(level)
+    # The queue SDK is chatty at DEBUG; keep third-party loggers at WARNING.
+    logging.getLogger("vercel").setLevel(logging.WARNING)
+
+
 def main() -> None:
+    configure_logging()
     Worker().run()
 
 
