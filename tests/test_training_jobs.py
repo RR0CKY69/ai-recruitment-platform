@@ -8,7 +8,7 @@ the API readiness gate is exercised.
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine
@@ -51,7 +51,7 @@ DURABLE_ENV = "ML_DURABLE_TRAINING_ENABLED"
 
 
 def _utc_now():
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _make_engine():
@@ -1326,3 +1326,40 @@ def test_tigris_storage_client_uses_configured_timeouts(monkeypatch):
     assert config.read_timeout == 180.0
     assert config.retries["max_attempts"] == 4
     assert config.retries["mode"] == "standard"
+
+def test_vercel_publisher_converts_uuid_idempotency_key_to_string(monkeypatch):
+    import sys
+    import types
+    from uuid import uuid4
+
+    captured = {}
+
+    class FakeQueueClient:
+        def send(self, topic, payload, *, idempotency_key=None):
+            captured["topic"] = topic
+            captured["payload"] = payload
+            captured["idempotency_key"] = idempotency_key
+            return "message-123"
+
+    fake_vercel = types.ModuleType("vercel")
+    fake_queue = types.ModuleType("vercel.queue")
+    fake_sync = types.ModuleType("vercel.queue.sync")
+    fake_sync.QueueClient = FakeQueueClient
+
+    monkeypatch.setitem(sys.modules, "vercel", fake_vercel)
+    monkeypatch.setitem(sys.modules, "vercel.queue", fake_queue)
+    monkeypatch.setitem(sys.modules, "vercel.queue.sync", fake_sync)
+
+    key = uuid4()
+    publisher = outbox.VercelOutboxPublisher()
+
+    result = publisher.publish(
+        topic="training-jobs",
+        payload={"job_id": "job-123"},
+        idempotency_key=key,
+    )
+
+    assert result == "message-123"
+    assert captured["topic"] == "training-jobs"
+    assert captured["idempotency_key"] == str(key)
+    assert isinstance(captured["idempotency_key"], str)

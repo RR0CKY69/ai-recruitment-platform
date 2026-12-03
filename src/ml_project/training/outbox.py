@@ -146,7 +146,9 @@ class VercelOutboxPublisher(OutboxPublisher):
         message_id = client.send(
             topic,
             payload,
-            idempotency_key=idempotency_key,
+            idempotency_key=(
+                str(idempotency_key) if idempotency_key is not None else None
+            ),
         )
         return str(message_id) if message_id is not None else None
 
