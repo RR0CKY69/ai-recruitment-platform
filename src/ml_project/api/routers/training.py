@@ -73,7 +73,10 @@ def _suitability_fingerprint_blocker(readiness: ModelTrainingReadinessResponse) 
 
 
 def _active_suitability_fingerprint(
-    session: Session, workspace_id: uuid.UUID, fingerprint: str | None
+    session: Session,
+    workspace_id: uuid.UUID,
+    fingerprint: str | None,
+    model_type: str = MODEL_TYPE_SUITABILITY,
 ) -> uuid.UUID | None:
     """Return the id of an in-flight suitability job training on ``fingerprint``.
 
@@ -88,7 +91,7 @@ def _active_suitability_fingerprint(
     return session.scalar(
         select(TrainingJob.id).where(
             TrainingJob.workspace_id == workspace_id,
-            TrainingJob.model_type == MODEL_TYPE_SUITABILITY,
+            TrainingJob.model_type == model_type,
             TrainingJob.status.in_(ACTIVE_JOB_STATUSES),
             TrainingJob.dataset_fingerprint == fingerprint,
         )
@@ -209,6 +212,14 @@ def _readiness_for_model_type(
         required_jobs = int(readiness["minimum_total_job_groups"])
         required_pairs = int(readiness["required_total_pairs"])
         dataset_fingerprint = readiness["dataset"]["fingerprint"]
+        snapshot = latest_successful_snapshot(
+            default_registry_root(),
+            model_name="candidate-ranking",
+            workspace_id=workspace_id,
+        )
+        if eligible and snapshot and snapshot.get("dataset_fingerprint") == dataset_fingerprint:
+            blockers.append("The eligible dataset fingerprint has not changed since the last successful ranking run.")
+            eligible = False
         reason = readiness["reason"]
     elif model_type == MODEL_TYPE_SEGMENTATION:
         from ml_project.models import Candidate
@@ -224,6 +235,16 @@ def _readiness_for_model_type(
         required_candidates = int(readiness["required_candidates"])
         reason = readiness["reason"]
         dataset_fingerprint = readiness.get("dataset_fingerprint")
+        snapshot = latest_successful_snapshot(
+            default_registry_root(),
+            model_name=segmentation.SEGMENTATION_MODEL_NAME,
+            workspace_id=workspace_id,
+        )
+        if eligible and snapshot and snapshot.get("dataset_fingerprint") == dataset_fingerprint:
+            blockers.append(
+                "The eligible dataset fingerprint has not changed since the last successful segmentation run."
+            )
+            eligible = False
         # segmentation has no job/pair minimums.
         required_jobs = 0
         required_pairs = 0
@@ -291,13 +312,16 @@ def submit_training_job(
     # Suitability training is deterministic on its dataset fingerprint, so a
     # job already training this exact data makes a second job redundant.
     active_job_id = _active_suitability_fingerprint(
-        session, payload.workspace_id, readiness.dataset_fingerprint
+        session,
+        payload.workspace_id,
+        readiness.dataset_fingerprint,
+        payload.model_type,
     )
     if active_job_id is not None:
         _raise_training_conflict(
             readiness,
             reason=(
-                "A suitability training job for this unchanged dataset is already "
+                f"A {payload.model_type} training job for this unchanged dataset is already "
                 f"in progress (job {active_job_id}); wait for it to finish before "
                 "submitting again."
             ),
@@ -353,6 +377,13 @@ def submit_all_eligible_models(
             session, payload.workspace_id, model_type, durable=durable
         )
         if not readiness.can_train_now:
+            continue
+        if _active_suitability_fingerprint(
+            session,
+            payload.workspace_id,
+            readiness.dataset_fingerprint,
+            model_type,
+        ) is not None:
             continue
         job, entry = create_training_job_and_outbox(
             session,

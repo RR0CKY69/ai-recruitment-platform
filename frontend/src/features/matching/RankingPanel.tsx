@@ -23,7 +23,9 @@ export default function RankingPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-slate-100">
-            Heuristic ordering of experimental suitability scores — not a trained ranker
+            {data?.model_kind === 'trained'
+              ? 'Registered workspace-trained ranking model'
+              : 'Heuristic ordering of experimental suitability scores — not a trained ranker'}
           </h3>
           {jobTitle && <p className="mt-1 text-xs text-slate-400">Job being evaluated: {jobTitle}</p>}
         </div>

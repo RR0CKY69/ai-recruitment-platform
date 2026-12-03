@@ -189,7 +189,7 @@ export interface RankingEntry {
 export interface RankingResponse {
   capability: string
   state: 'experimental'
-  model_kind: 'heuristic'
+  model_kind: 'heuristic' | 'trained'
   basis: string
   readiness: RankingReadiness
   limitations: string[]

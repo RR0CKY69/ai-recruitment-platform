@@ -35,7 +35,11 @@ from sqlalchemy.orm import Session
 
 from ml_project.capabilities import segmentation, suitability
 from ml_project.capabilities.ranking_training import train_ranking_experiment
-from ml_project.capabilities.retraining import retrain_suitability
+from ml_project.capabilities.retraining import (
+    RetrainingNotEligible,
+    latest_successful_snapshot,
+    retrain_suitability,
+)
 from ml_project.config import get_artifact_storage_settings
 from ml_project.database import create_database_engine, create_session_factory
 from ml_project.model_registry import (
@@ -209,10 +213,25 @@ def _run_suitability(session: Session, workspace_id: UUID, config: dict[str, Any
 
 def _run_ranking(session: Session, workspace_id: UUID, config: dict[str, Any]) -> TrainingResult:
     experiment_id = f"durable_{uuid.uuid4().hex[:12]}"
+    registry_root = default_registry_root()
+    from ml_project.feature_extraction import build_training_dataset
+    from ml_project.training_harness import dataset_fingerprint
+    dataset = build_training_dataset(session, workspace_id=workspace_id)
+    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
+    existing = latest_successful_snapshot(
+        registry_root,
+        model_name="candidate-ranking",
+        workspace_id=workspace_id,
+    )
+    if existing and existing.get("dataset_fingerprint") == fingerprint:
+        raise RetrainingNotEligible(
+            ["The eligible dataset fingerprint has not changed since the last successful ranking run."]
+        )
     outcome = train_ranking_experiment(
         session,
         workspace_id=workspace_id,
         experiment_id=experiment_id,
+        registry_root=registry_root,
     )
 
     metrics = {
@@ -227,12 +246,25 @@ def _run_ranking(session: Session, workspace_id: UUID, config: dict[str, Any]) -
         model_aggregates[model_name] = model_result.get("aggregate", {})
     metrics["models"] = model_aggregates
 
+    registered = outcome.get("registered_model") or {}
+    model_version_id = registered.get("model_version")
+    artifact_reference = outcome["experiment_id"]
+    if model_version_id:
+        model_id = ModelVersionID(
+            registered["model_name"], str(model_version_id)
+        )
+        artifact_reference = _try_upload_artifact_to_tigris(
+            model_id,
+            registry_root,
+            ModelRegistry(registry_root).get_model_metadata(model_id),
+        ) or model_id.metadata_id
+
     return TrainingResult(
         model_type=MODEL_TYPE_RANKING,
         dataset_fingerprint=outcome["dataset_fingerprint"],
         metrics=metrics,
-        artifact_reference=outcome["experiment_id"],
-        model_version_id=None,
+        artifact_reference=artifact_reference,
+        model_version_id=model_version_id,
     )
 
 
@@ -246,24 +278,46 @@ def _run_segmentation(session: Session, workspace_id: UUID, config: dict[str, An
             select(Candidate).where(Candidate.workspace_id == workspace_id)
         ).all()
     )
-    result = segmentation.segment_candidates(candidates)
+    registry_root = default_registry_root()
+    readiness = segmentation.training_readiness(
+        candidates, workspace_id=workspace_id
+    )
+    existing = latest_successful_snapshot(
+        registry_root,
+        model_name=segmentation.SEGMENTATION_MODEL_NAME,
+        workspace_id=workspace_id,
+    )
+    if existing and existing.get("dataset_fingerprint") == readiness.get("dataset_fingerprint"):
+        raise RetrainingNotEligible(
+            ["The eligible dataset fingerprint has not changed since the last successful segmentation run."]
+        )
+    outcome = segmentation.train_segmentation_snapshot(
+        candidates,
+        workspace_id=workspace_id,
+        registry_root=registry_root,
+    )
 
     metrics = {
-        "n_candidates": result.get("n_candidates"),
-        "n_clusters": result.get("n_clusters"),
-        "silhouette_score": result.get("silhouette_score"),
-        "segments": result.get("segments"),
+        "n_candidates": outcome.get("n_candidates"),
+        "n_clusters": outcome.get("n_clusters"),
+        "silhouette_score": outcome.get("silhouette_score"),
     }
-    fingerprint = segmentation.training_readiness(candidates, workspace_id=workspace_id).get(
-        "dataset_fingerprint"
+    model_id = ModelVersionID(
+        segmentation.SEGMENTATION_MODEL_NAME,
+        str(outcome["model_version"]),
     )
+    artifact_reference = _try_upload_artifact_to_tigris(
+        model_id,
+        registry_root,
+        ModelRegistry(registry_root).get_model_metadata(model_id),
+    ) or model_id.metadata_id
 
     return TrainingResult(
         model_type=MODEL_TYPE_SEGMENTATION,
-        dataset_fingerprint=fingerprint or "",
+        dataset_fingerprint=outcome["dataset_fingerprint"] or "",
         metrics=metrics,
-        artifact_reference=None,
-        model_version_id=None,
+        artifact_reference=artifact_reference,
+        model_version_id=outcome["model_version"],
     )
 
 
@@ -315,6 +369,11 @@ def _refresh_heartbeat_loop(
                 if job is not None and job.status == "running":
                     refresh_heartbeat(session, job)
                     session.commit()
+                    logger.info(
+                        "training.job_heartbeat job_id=%s lease_seconds=%s",
+                        job_id,
+                        DEFAULT_LEASE_DURATION_SECONDS,
+                    )
         except BaseException:  # noqa: BLE001 - heartbeat failure is non-fatal
             logger.warning(
                 "training.heartbeat_refresh_failed job_id=%s; will retry next interval",
@@ -379,6 +438,11 @@ def process_message(
     payload = message.payload or {}
     job_id_raw = payload.get("job_id")
     workspace_id_raw = payload.get("workspace_id")
+    logger.info(
+        "training.message_decoded message_id=%s payload_keys=%s",
+        message.message_id,
+        sorted(payload.keys()),
+    )
     logger.info(
         "training.message_received message_id=%s topic=%s delivery_count=%s job_id=%s workspace_id=%s",
         message.message_id,
@@ -806,6 +870,12 @@ class Worker:
         is now logged with its type so a misconfiguration is visible in the
         daemon logs instead of presenting as a silent, idle worker.
         """
+        logger.info(
+            "training.queue_poll_started topic=%s consumer_group=%s limit=%s",
+            getattr(self.consumer, "topic", outbox.get_training_topic()),
+            getattr(self.consumer, "consumer_group", outbox.get_consumer_group()),
+            5,
+        )
         try:
             return self.consumer.poll(limit=5)
         except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
@@ -878,6 +948,12 @@ class Worker:
                 if once:
                     break
         finally:
+            logger.info(
+                "training.worker_stopping processed=%s errors=%s poll_errors=%s",
+                self._processed,
+                self._errors,
+                self._poll_errors,
+            )
             logger.info(
                 "training.worker_shutdown processed=%s errors=%s poll_errors=%s",
                 self._processed,

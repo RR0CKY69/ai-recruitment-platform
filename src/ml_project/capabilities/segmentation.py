@@ -10,16 +10,25 @@ signal and is never converted into a suitability label.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import re
 import warnings
 from typing import Any
 
+import joblib
 import numpy as np
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
 from sklearn.preprocessing import StandardScaler
 
 from ml_project.capabilities.status import CapabilityUnavailable
+from ml_project.model_registry import (
+    ModelRegistry,
+    ModelVersionID,
+    RegistryError,
+    default_registry_root,
+)
 from ml_project.models import Candidate
 
 CAPABILITY_KEY = "segmentation"
@@ -27,6 +36,7 @@ MIN_CANDIDATES = 12
 MIN_ROWS_PER_CLUSTER = 2
 MAX_CLUSTERS = 6
 RANDOM_STATE = 42
+SEGMENTATION_MODEL_NAME = "candidate-segmentation"
 
 #: Feature contract: non-sensitive profile structure only.
 SEGMENTATION_FEATURES: list[dict[str, str]] = [
@@ -164,7 +174,8 @@ def _min_cluster_size(labels: np.ndarray) -> int:
 
 
 def _fit_labels(matrix: np.ndarray, n_clusters: int) -> np.ndarray:
-    scaled = StandardScaler().fit_transform(matrix)
+    scaler = StandardScaler().fit(matrix)
+    scaled = scaler.transform(matrix)
     return KMeans(
         n_clusters=n_clusters, random_state=RANDOM_STATE, n_init=10
     ).fit_predict(scaled)
@@ -317,5 +328,163 @@ def segment_candidates(
         "warnings": [
             "Segments describe profile structure only and are not suitability or hiring signals.",
             f"Silhouette scores on {len(candidates)} candidates are indicative, not conclusive.",
+        ],
+    }
+
+
+def _next_segmentation_version(registry: ModelRegistry) -> str:
+    pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)-exp$")
+    versions = []
+    for record in registry.list_models():
+        if record.get("model_name") == SEGMENTATION_MODEL_NAME:
+            match = pattern.match(str(record.get("version", "")))
+            if match:
+                versions.append(tuple(int(value) for value in match.groups()))
+    if not versions:
+        return "1.0.0-exp"
+    major, minor, patch = max(versions)
+    return f"{major}.{minor}.{patch + 1}-exp"
+
+
+def train_segmentation_snapshot(
+    candidates: list[Candidate],
+    *,
+    workspace_id: Any,
+    registry_root: Any | None = None,
+) -> dict[str, Any]:
+    """Fit and register a persisted K-Means snapshot for a workspace."""
+    readiness = training_readiness(candidates, workspace_id=workspace_id)
+    if not readiness["eligible"]:
+        raise CapabilityUnavailable(CAPABILITY_KEY, readiness["reason"])
+
+    eligible = sorted(_usable_candidates(candidates), key=lambda candidate: str(candidate.id))
+    selected, used_features = _select_columns(_raw_rows(eligible))
+    matrix = _impute(selected)
+    n_clusters, silhouette = choose_cluster_count(matrix)
+    scaler = StandardScaler().fit(matrix)
+    scaled = scaler.transform(matrix)
+    kmeans = KMeans(
+        n_clusters=n_clusters, random_state=RANDOM_STATE, n_init=10
+    ).fit(scaled)
+
+    serialized = io.BytesIO()
+    joblib.dump(
+        {
+            "kmeans": kmeans,
+            "scaler": scaler,
+            "used_features": used_features,
+            "n_clusters": n_clusters,
+        },
+        serialized,
+    )
+
+    registry = ModelRegistry(
+        registry_root if registry_root is not None else default_registry_root()
+    )
+    version = _next_segmentation_version(registry)
+    model_id = ModelVersionID(SEGMENTATION_MODEL_NAME, version)
+    metadata = registry.register_model(
+        model_id,
+        algorithm="kmeans",
+        experiment_id=f"segmentation_{workspace_id}",
+        dataset_fingerprint=readiness["dataset_fingerprint"],
+        feature_schema_version="1.0",
+        feature_columns=used_features,
+        excluded_features=[
+            name for name in _FEATURE_NAMES if name not in used_features
+        ],
+        random_seed=RANDOM_STATE,
+        hyperparameters={"n_clusters": n_clusters, "n_init": 10},
+        validation_strategy="silhouette score with a minimum cluster-size gate",
+        fold_count=0,
+        macro_f1=0.0,
+        balanced_accuracy=0.0,
+        per_class_metrics={},
+        artifact_bytes=serialized.getvalue(),
+        extra={
+            "snapshot_fitted_on": "complete usable workspace candidate population",
+            "rows_fitted": len(eligible),
+            "candidates_in_training": len(eligible),
+            "workspace_id": str(workspace_id),
+            "n_clusters": n_clusters,
+            "silhouette_score": silhouette,
+        },
+    )
+    return {
+        "model_name": SEGMENTATION_MODEL_NAME,
+        "model_version": version,
+        "model_version_id": model_id.metadata_id,
+        "dataset_fingerprint": readiness["dataset_fingerprint"],
+        "n_candidates": len(eligible),
+        "n_clusters": n_clusters,
+        "silhouette_score": silhouette,
+        "metadata": metadata,
+    }
+
+
+def predict_registered_segmentation(
+    candidates: list[Candidate],
+    *,
+    workspace_id: Any,
+    registry_root: Any | None = None,
+) -> dict[str, Any] | None:
+    """Assign candidates using the latest verified workspace segmentation snapshot."""
+    registry = ModelRegistry(
+        registry_root if registry_root is not None else default_registry_root()
+    )
+    records = [
+        record
+        for record in registry.list_models()
+        if record.get("model_name") == SEGMENTATION_MODEL_NAME
+        and record.get("lifecycle_status") != "rejected"
+        and (record.get("extra") or {}).get("workspace_id") == str(workspace_id)
+    ]
+    if not records:
+        return None
+    record = max(records, key=lambda item: str(item.get("registered_at_utc", "")))
+    model_id = ModelVersionID(SEGMENTATION_MODEL_NAME, str(record["version"]))
+    from ml_project.config import get_artifact_storage_settings
+    settings = get_artifact_storage_settings()
+    if settings.is_tigris:
+        from ml_project.artifact_storage import ArtifactStorageError, get_artifact_storage
+        try:
+            storage = get_artifact_storage(settings, read_only=True)
+            data = storage.download_model(str(record["version"]))
+            bundle = joblib.load(io.BytesIO(data))
+            metadata = storage.download_metadata(str(record["version"]))
+            if not storage.verify_model_sha256(
+                str(record["version"]),
+                (metadata.get("artifact") or {}).get("sha256", ""),
+            ):
+                raise CapabilityUnavailable(CAPABILITY_KEY, "segmentation artifact checksum mismatch")
+        except ArtifactStorageError as error:
+            raise CapabilityUnavailable(CAPABILITY_KEY, f"segmentation model unavailable: {error}") from error
+    else:
+        try:
+            bundle, _metadata = registry.load_registered_model(model_id)
+        except RegistryError as error:
+            raise CapabilityUnavailable(CAPABILITY_KEY, f"segmentation model unavailable: {error}") from error
+
+    eligible = sorted(_usable_candidates(candidates), key=lambda candidate: str(candidate.id))
+    used_features = list(bundle["used_features"])
+    name_to_index = {name: index for index, name in enumerate(_FEATURE_NAMES)}
+    indices = [name_to_index[name] for name in used_features]
+    matrix = _raw_rows(eligible)[:, indices]
+    matrix = _impute(matrix)
+    labels = bundle["kmeans"].predict(bundle["scaler"].transform(matrix))
+    assignments = [
+        {"candidate_id": str(candidate.id), "candidate_name": candidate.full_name, "segment": int(label)}
+        for candidate, label in zip(eligible, labels, strict=True)
+    ]
+    return {
+        "capability": CAPABILITY_KEY,
+        "state": "experimental",
+        "model_version_id": record["model_version_id"],
+        "dataset_fingerprint": record["dataset_fingerprint"],
+        "n_candidates": len(eligible),
+        "n_clusters": int(bundle["n_clusters"]),
+        "assignments": assignments,
+        "warnings": [
+            "Segments describe profile structure only and are not suitability or hiring signals."
         ],
     }

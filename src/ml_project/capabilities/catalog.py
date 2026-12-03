@@ -667,6 +667,9 @@ def build_catalog(
         [] if ranking["feasible_now"] else [ranking["reason"]]
     )
     durable = is_durable_training_available()
+    ranking_snapshot = latest_successful_snapshot(
+        registry_root, model_name="candidate-ranking", workspace_id=workspace_id
+    )
     ranking["training_readiness"] = {
         "eligible": bool(ranking["feasible_now"]),
         "eligible_jobs": int(ranking["dataset"]["jobs"]),
@@ -696,10 +699,14 @@ def build_catalog(
         name="Candidate Ranking",
         purpose="Order candidates for a job by learned relevance.",
         method="Learning-to-rank contract over per-pair relevance scores (not trained)",
-        state=CapabilityState(ranking["state"]),
-        trained=False,
-        evaluated=False,
-        integration="readiness + evaluation harness only",
+        state=CapabilityState.AVAILABLE
+        if ranking_snapshot
+        else CapabilityState(ranking["state"]),
+        trained=ranking_snapshot is not None,
+        evaluated=ranking_snapshot is not None,
+        integration="registered ranking model + job-scoped inference"
+        if ranking_snapshot
+        else "readiness + evaluation harness only",
         limitations=[
             "No validation fold holds 3+ fully labeled multi-level jobs."
             if not ranking["feasible_now"]
@@ -727,17 +734,26 @@ def build_catalog(
         candidate_profiles, workspace_id=workspace_id
     )
     segmentation_ready = segmentation_readiness["eligible"]
+    segmentation_snapshot = latest_successful_snapshot(
+        registry_root,
+        model_name=segmentation.SEGMENTATION_MODEL_NAME,
+        workspace_id=workspace_id,
+    )
     segmentation_status = CapabilityStatus(
         key="segmentation",
         name="Candidate Segmentation",
         purpose="Group candidates by non-sensitive profile structure.",
         method="K-Means on standardized experience/skills/profile-completeness features",
-        state=CapabilityState.EXPERIMENTAL
+        state=CapabilityState.AVAILABLE
+        if segmentation_snapshot
+        else CapabilityState.EXPERIMENTAL
         if segmentation_ready
         else CapabilityState.BLOCKED_INSUFFICIENT_DATA,
-        trained=False,
-        evaluated=False,
-        integration="on-demand workspace clustering",
+        trained=segmentation_snapshot is not None,
+        evaluated=segmentation_snapshot is not None,
+        integration="registered persisted K-Means + workspace inference"
+        if segmentation_snapshot
+        else "on-demand workspace clustering",
         limitations=[
             "Segments are descriptive, never suitability labels.",
             "Small samples give unstable silhouettes.",

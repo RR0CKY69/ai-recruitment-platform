@@ -36,7 +36,11 @@ from ml_project.api.schemas import (
 )
 from ml_project.capabilities import ranking, semantic, suitability, time_to_hire
 from ml_project.capabilities.catalog import build_catalog
-from ml_project.capabilities.segmentation import MIN_CANDIDATES, segment_candidates
+from ml_project.capabilities.segmentation import (
+    MIN_CANDIDATES,
+    predict_registered_segmentation,
+    segment_candidates,
+)
 from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.models import (
     Candidate,
@@ -120,6 +124,22 @@ def rank_job_candidates(
     require_workspace_membership(session, user, payload.workspace_id)
     job = _workspace_job(session, payload.workspace_id, payload.job_id)
     candidates = _assigned_candidates(session, payload.workspace_id, job.id)
+    trained = ranking.predict_trained_job_ranking(
+        session, job, candidates
+    )
+    if trained is not None:
+        return RankingResponse(
+            capability="ranking",
+            state="experimental",
+            model_kind="trained",
+            basis="Registered workspace-trained ranking model",
+            readiness=ranking.ranking_readiness(session, workspace_id=payload.workspace_id),
+            limitations=[
+                "Trained ranking is experimental and requires human review.",
+                "Ranking scores do not change pipeline stage or hiring decisions.",
+            ],
+            entries=trained["entries"],
+        )
     try:
         scored = suitability.predict_job_suitability(session, job, candidates)
     except CapabilityUnavailable as error:
@@ -167,6 +187,12 @@ def get_segmentation(
         .options(selectinload(Candidate.skills))
         .where(Candidate.workspace_id == workspace_id)
     ).all()
+    registered = predict_registered_segmentation(
+        list(candidates),
+        workspace_id=workspace_id,
+    )
+    if registered is not None:
+        return SegmentationResponse(**registered)
     try:
         result = segment_candidates(list(candidates), n_clusters=n_clusters)
     except CapabilityUnavailable as error:

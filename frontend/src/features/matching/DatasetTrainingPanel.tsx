@@ -67,6 +67,12 @@ interface TrainingJobEntry {
   error_details?: string | null
 }
 
+interface TrainingNotification {
+  id: string
+  tone: 'success' | 'error' | 'info'
+  message: string
+}
+
 export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvailability }) {
   const {
     current,
@@ -84,6 +90,15 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
   const [trainingJobs, setTrainingJobs] = useState<TrainingJobEntry[]>([])
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const [notifications, setNotifications] = useState<TrainingNotification[]>([])
+
+  const notify = useCallback((notification: Omit<TrainingNotification, 'id'>) => {
+    if (!mountedRef.current) return
+    setNotifications((prev) => [
+      ...prev.slice(-4),
+      { ...notification, id: `${Date.now()}-${Math.random()}` },
+    ])
+  }, [])
 
   // Workspace this component is currently showing. Late responses for a
   // previous workspace must never be written into state.
@@ -167,11 +182,25 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
           const job = await fetchTrainingJob(workspaceId, jobId)
           if (cancelled || activeWorkspaceRef.current !== workspaceId) return
           if (!mountedRef.current) return
-          setTrainingJobs((prev) =>
-            prev.some((entry) => entry.id === job.id)
+          setTrainingJobs((prev) => {
+            const previous = prev.find((entry) => entry.id === job.id)
+            if (previous && !isTerminal(previous.status) && isTerminal(job.status)) {
+              if (job.status === 'succeeded') {
+                notify({
+                  tone: 'success',
+                  message: `${job.model_type} training succeeded (job ${job.id.slice(0, 8)}).`,
+                })
+              } else if (job.status === 'failed') {
+                notify({
+                  tone: 'error',
+                  message: `${job.model_type} training failed (job ${job.id.slice(0, 8)}): ${job.error_details || 'No error details returned.'}`,
+                })
+              }
+            }
+            return prev.some((entry) => entry.id === job.id)
               ? prev.map((entry) => (entry.id === job.id ? toEntry(job) : entry))
               : [...prev, toEntry(job)]
-          )
+          })
           if (isTerminal(job.status)) {
             // Stop polling this id and reconcile with the server history.
             void refreshJobs()
@@ -232,6 +261,12 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
             })
           }
           return Array.from(byId.values())
+        })
+        notify({
+          tone: 'info',
+          message: submitted.length
+            ? `${submitted.length} eligible model training job(s) submitted.`
+            : 'No eligible model training jobs were submitted.',
         })
       }
       await refreshJobs()
@@ -395,6 +430,19 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
       </details>
 
       <div className="matching-training-controls">
+        {notifications.length > 0 && (
+          <div aria-live="polite" className="matching-training-notifications">
+            {notifications.map((notification) => (
+              <div
+                key={notification.id}
+                className={`matching-training-notice ${notification.tone === 'error' ? 'is-warning' : notification.tone === 'success' ? 'is-ready' : ''}`}
+                role={notification.tone === 'error' ? 'alert' : 'status'}
+              >
+                {notification.message}
+              </div>
+            ))}
+          </div>
+        )}
         {retraining.training_supported === true ? (
           <div className="matching-training-notice is-ready" role="status">
             <strong>Durable training is available</strong>

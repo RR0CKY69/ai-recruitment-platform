@@ -14,14 +14,26 @@ so a learned ranker can be plugged in once the data gate is met.
 
 from __future__ import annotations
 
+import io
 from typing import Any
 
+import joblib
+import numpy as np
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.capabilities.suitability import CLASS_LABELS
+from ml_project.config import get_artifact_storage_settings
 from ml_project.evaluation import evaluate_job_ranking
 from ml_project.feature_extraction import build_training_dataset
+from ml_project.model_registry import (
+    ModelRegistry,
+    ModelVersionID,
+    RegistryError,
+    default_registry_root,
+)
+from ml_project.models import JobCandidate
 from ml_project.training_harness import dataset_fingerprint, make_folds
 
 CAPABILITY_KEY = "ranking"
@@ -54,9 +66,134 @@ def evaluate_ranked_job(
     import pandas as pd
 
     frame = pd.DataFrame(
-        [{"candidate_id": cid, "relevance_label": labels[cid]} for cid in labels]
+        [
+            {"candidate_id": candidate_id, "relevance_label": labels[candidate_id]}
+            for candidate_id in labels
+        ]
     )
     return evaluate_job_ranking(ranked_candidate_ids, frame)
+
+
+RANKING_MODEL_NAME = "candidate-ranking"
+
+
+def predict_trained_job_ranking(
+        session: Session,
+        job: Any,
+        candidates: list[Any],
+        *,
+        registry_root: Any | None = None,
+) -> dict[str, Any] | None:
+        """Load and apply the latest workspace-registered ranking model.
+
+        Returns ``None`` when no verified ranking snapshot exists.  This function
+        never falls back to suitability heuristics; callers can retain heuristic
+        ranking explicitly only as a separate fallback.
+        """
+        registry = ModelRegistry(
+            registry_root if registry_root is not None else default_registry_root()
+        )
+        records = [
+            record
+            for record in registry.list_models()
+            if record.get("model_name") == RANKING_MODEL_NAME
+            and record.get("lifecycle_status") != "rejected"
+            and (record.get("extra") or {}).get("workspace_id") == str(job.workspace_id)
+        ]
+        if not records:
+            return None
+        record = max(records, key=lambda item: str(item.get("registered_at_utc", "")))
+        model_id = ModelVersionID(RANKING_MODEL_NAME, str(record["version"]))
+
+        settings = get_artifact_storage_settings()
+        if settings.is_tigris:
+            from ml_project.artifact_storage import get_artifact_storage
+            storage = get_artifact_storage(settings, read_only=True)
+            data = storage.download_model(str(record["version"]))
+            estimator = joblib.load(io.BytesIO(data))
+            metadata = storage.download_metadata(str(record["version"]))
+            expected_sha = (metadata.get("artifact") or {}).get("sha256")
+            if not expected_sha or not storage.verify_model_sha256(str(record["version"]), expected_sha):
+                raise CapabilityUnavailable(CAPABILITY_KEY, "ranking artifact checksum mismatch")
+        else:
+            try:
+                estimator, metadata = registry.load_registered_model(model_id)
+            except RegistryError as error:
+                raise CapabilityUnavailable(CAPABILITY_KEY, f"ranking model unavailable: {error}") from error
+
+        dataset = build_training_dataset(session, workspace_id=job.workspace_id)
+        candidate_ids = {str(candidate.id) for candidate in candidates}
+        associations = session.scalars(
+            select(JobCandidate).where(
+                JobCandidate.workspace_id == job.workspace_id,
+                JobCandidate.job_id == job.id,
+                JobCandidate.removed_at.is_(None),
+            )
+        ).all()
+        pair_to_candidate = {
+            str(association.id): str(association.candidate_id)
+            for association in associations
+            if str(association.candidate_id) in candidate_ids
+        }
+
+        rows = []
+        ids = []
+        names = {}
+        candidate_by_id = {str(candidate.id): candidate for candidate in candidates}
+        for index, pair_id in enumerate(dataset.pair_id):
+            pair = str(pair_id)
+            if str(dataset.job_group.iloc[index]) != str(job.id):
+                continue
+            candidate_id = pair_to_candidate.get(pair)
+            if candidate_id is None:
+                continue
+            rows.append(dataset.features.iloc[[index]])
+            ids.append(candidate_id)
+            names[candidate_id] = getattr(candidate_by_id[candidate_id], "full_name", None)
+        if not rows:
+            raise CapabilityUnavailable(CAPABILITY_KEY, "no job-specific ranking features available")
+
+        import pandas as pd
+        frame = pd.concat(rows, axis=0)
+        classes = getattr(estimator, "classes_", np.asarray([]))
+        probabilities = estimator.predict_proba(frame)
+        scores = np.zeros(probabilities.shape[0], dtype=float)
+        for cls, weight in ((0, 0.0), (1, 1.0), (2, 2.0)):
+            matches = np.where(classes == cls)[0]
+            if matches.size:
+                scores += weight * probabilities[:, matches[0]]
+        entries = [
+            {
+                "candidate_id": candidate_id,
+                "candidate_name": names[candidate_id],
+                "score": float(score),
+            }
+            for candidate_id, score in zip(ids, scores, strict=True)
+        ]
+        entries.sort(key=lambda item: (-item["score"], item["candidate_id"]))
+        return {
+            "model_type": "ranking",
+            "model_kind": "trained",
+            "model_version_id": record["model_version_id"],
+            "dataset_fingerprint": record["dataset_fingerprint"],
+            "metrics": record.get("metrics", {}),
+            "entries": [
+                {
+                    "rank": index + 1,
+                    "candidate_id": entry["candidate_id"],
+                    "candidate_name": entry["candidate_name"],
+                    "predicted_class": None,
+                    "expected_relevance": entry["score"],
+                    "explanation_components": {},
+                    "rationale": [
+                        "Ordered by a registered, workspace-trained ranking model.",
+                        "Training probabilities are decision support and require human review.",
+                    ],
+                    "tie_break_explanation": "Candidate ID ascending breaks equal scores.",
+                }
+                for index, entry in enumerate(entries)
+            ],
+        }
 
 
 def ranking_readiness(session: Session, workspace_id: Any | None = None) -> dict[str, Any]:
@@ -156,7 +293,6 @@ def ranking_readiness(session: Session, workspace_id: Any | None = None) -> dict
             else "Dataset satisfies the job-group-safe ranking gate."
         ),
     }
-
 
 def rank_by_expected_relevance(
     predictions: list[dict[str, Any]], k: int | None = None

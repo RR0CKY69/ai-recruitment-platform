@@ -727,7 +727,7 @@ class RankingEntryResponse(BaseModel):
 class RankingResponse(BaseModel):
     capability: str
     state: Literal["not_trained", "trainable", "experimental", "unavailable"]
-    model_kind: Literal["heuristic"]
+    model_kind: Literal["heuristic", "trained"]
     basis: str
     readiness: dict[str, Any]
     limitations: list[str] = Field(default_factory=list)
@@ -860,7 +860,7 @@ class SegmentationAssignmentResponse(BaseModel):
     candidate_id: UUID
     candidate_name: str
     segment: int
-    segment_label: str
+    segment_label: str = "Registered cluster"
 
 
 class SegmentationResponse(BaseModel):
@@ -869,10 +869,12 @@ class SegmentationResponse(BaseModel):
     n_candidates: int
     n_clusters: int
     silhouette_score: float | None = None
-    features: list[dict[str, str]]
-    segments: list[SegmentationSegmentResponse]
+    model_version_id: str | None = None
+    dataset_fingerprint: str | None = None
+    features: list[dict[str, str]] = Field(default_factory=list)
+    segments: list[SegmentationSegmentResponse] = Field(default_factory=list)
     assignments: list[SegmentationAssignmentResponse]
-    excluded_attributes: list[str]
+    excluded_attributes: list[str] = Field(default_factory=list)
     stability_note: str
     warnings: list[str] = Field(default_factory=list)
 

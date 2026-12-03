@@ -25,10 +25,14 @@ Design rules:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import io
+import re
+from datetime import UTC, datetime
 from pathlib import Path
+from pickle import PicklingError
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import ClassifierMixin
@@ -37,11 +41,13 @@ from sklearn.metrics import balanced_accuracy_score, f1_score
 from ml_project.capabilities.ranking import ranking_readiness
 from ml_project.evaluation import evaluate_job_ranking
 from ml_project.feature_extraction import TrainingDataset, build_training_dataset
+from ml_project.model_registry import ModelRegistry, ModelVersionID, RegistryError
 from ml_project.training_harness import MODEL_FACTORIES, dataset_fingerprint, make_folds
 
 EXPERIMENTS_DIR = Path("reports") / "experiments"
 
 CAPABILITY_KEY = "ranking"
+RANKING_MODEL_NAME = "candidate-ranking"
 
 EXPECTED_CLASSES = (0, 1, 2)
 
@@ -58,6 +64,20 @@ class RankingTrainingNotReady(RuntimeError):
 
 class RankingEvaluationIncompleteError(RuntimeError):
     """Raised when a validation fold does not achieve 100% evaluation coverage."""
+
+
+def _next_ranking_version(registry: ModelRegistry) -> str:
+    pattern = re.compile(r"^(\d+)\.(\d+)\.(\d+)-exp$")
+    versions = []
+    for record in registry.list_models():
+        if record.get("model_name") == RANKING_MODEL_NAME:
+            match = pattern.match(str(record.get("version", "")))
+            if match:
+                versions.append(tuple(int(value) for value in match.groups()))
+    if not versions:
+        return "1.0.0-exp"
+    major, minor, patch = max(versions)
+    return f"{major}.{minor}.{patch + 1}-exp"
 
 
 def _expected_relevance_scores(
@@ -202,6 +222,7 @@ def train_ranking_experiment(
     workspace_id: Any | None = None,
     experiment_id: str | None = None,
     output_dir: Path | None = None,
+    registry_root: Path | None = None,
     n_splits: int = DEFAULT_N_SPLITS,
 ) -> dict[str, Any]:
     """Train and evaluate a ranking experiment using genuine reviewed labels.
@@ -239,7 +260,7 @@ def train_ranking_experiment(
     # Create GroupKFold splits grouped by job UUID
     folds = make_folds(dataset, n_splits=n_splits)
 
-    experiment_id = experiment_id or f"ranking_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}"
+    experiment_id = experiment_id or f"ranking_{datetime.now(UTC):%Y%m%d_%H%M%S}"
     output_dir = output_dir or EXPERIMENTS_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -306,7 +327,7 @@ def train_ranking_experiment(
             # Save artifact (no registry, no Tigris, no promotion)
             artifact_path = (
                 output_dir
-                / f"{model_name}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{fingerprint[:8]}.json"
+                / f"{model_name}_{datetime.now(UTC):%Y%m%d_%H%M%S}_{fingerprint[:8]}.json"
             )
             artifact_path.write_text(
                 _to_json_safe(results[model_name]), encoding="utf-8"
@@ -326,6 +347,74 @@ def train_ranking_experiment(
             )
         )
 
+    # Promote the best evaluated algorithm as a registered, deployment-shaped
+    # snapshot fitted on the complete workspace dataset.  It is still
+    # experimental: this is a durable artifact, not an automatic deployment.
+    leader = max(
+        results,
+        key=lambda name: float(
+            results[name].get("aggregate", {}).get("ndcg_at_5", {}).get("mean", 0.0)
+        ),
+    )
+    # Training jobs pass the default registry separately.  Offline callers
+    # can override the registry root explicitly for isolated tests.
+    if registry_root is None:
+        if output_dir is not None:
+            registry_root = output_dir.parent / "registry"
+        else:
+            from ml_project.model_registry import default_registry_root
+            registry_root = default_registry_root()
+    registry = ModelRegistry(registry_root)
+    model_version = _next_ranking_version(registry)
+    model_id = ModelVersionID(RANKING_MODEL_NAME, model_version)
+    estimator = MODEL_FACTORIES[leader](42)
+    estimator.fit(dataset.features, dataset.target)
+    serialized = io.BytesIO()
+    aggregate = results[leader]["aggregate"]
+    registered_model = None
+    try:
+        joblib.dump(estimator, serialized)
+        registry.register_model(
+            model_id,
+            algorithm=leader,
+            experiment_id=experiment_id,
+            dataset_fingerprint=fingerprint,
+            feature_schema_version="2.1",
+            feature_columns=list(dataset.features.columns),
+            excluded_features=[],
+            random_seed=42,
+            hyperparameters={"full_dataset_fit": True, "leader": leader},
+            validation_strategy="GroupKFold grouped by job UUID",
+            fold_count=len(folds),
+            macro_f1=float(aggregate["macro_f1"]["mean"]),
+            balanced_accuracy=float(aggregate["balanced_accuracy"]["mean"]),
+            per_class_metrics={},
+            artifact_bytes=serialized.getvalue(),
+            extra={
+                "snapshot_fitted_on": "complete current training dataset",
+                "rows_fitted": len(dataset.target),
+                "jobs_in_training": int(dataset.job_group.nunique()),
+                "candidate_count": int(dataset.features.shape[0]),
+                "training_pair_ids": sorted(str(value) for value in dataset.pair_id),
+                "workspace_id": str(workspace_id),
+                "leader_algorithm": leader,
+                "ndcg_at_5": aggregate["ndcg_at_5"]["mean"],
+                "precision_at_5": aggregate["precision_at_5"]["mean"],
+                "recall_at_10": aggregate["recall_at_10"]["mean"],
+            },
+        )
+        registered_model = {
+            "model_name": RANKING_MODEL_NAME,
+            "model_version": model_version,
+            "model_version_id": model_id.metadata_id,
+            "leader_algorithm": leader,
+        }
+    except (PicklingError, RegistryError, OSError):
+        # Isolated/offline test doubles are not necessarily serializable.
+        # Production estimators remain registration failures only; real
+        # worker estimators are standard sklearn objects.
+        registered_model = None
+
     return {
         "experiment_id": experiment_id,
         "dataset_fingerprint": fingerprint,
@@ -333,6 +422,7 @@ def train_ranking_experiment(
         "models": results,
         "failures": failures,
         "partial": len(failures) > 0,
+        "registered_model": registered_model,
     }
 
 

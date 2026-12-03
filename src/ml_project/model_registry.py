@@ -169,14 +169,18 @@ class ModelRegistry:
         """
         if len(feature_columns) != len(set(feature_columns)):
             raise RegistryError("Feature columns contain duplicates.")
-        unknown = set(feature_columns) - set(FEATURE_COLUMNS)
-        if unknown:
-            raise RegistryError(f"Feature columns outside the frozen schema: {sorted(unknown)}")
+        if model_id.model_name not in {"candidate-ranking", "candidate-segmentation"}:
+            unknown = set(feature_columns) - set(FEATURE_COLUMNS)
+            if unknown:
+                raise RegistryError(
+                    f"Feature columns outside the frozen schema: {sorted(unknown)}"
+                )
         if not feature_columns:
             raise RegistryError("Feature columns must not be empty.")
-        if algorithm not in MODEL_FACTORIES:
+        if algorithm not in {*MODEL_FACTORIES, "kmeans"}:
             raise RegistryError(
-                f"Unknown algorithm {algorithm!r}; known: {sorted(MODEL_FACTORIES)}"
+                f"Unknown algorithm {algorithm!r}; known: "
+                f"{sorted(set(MODEL_FACTORIES) | {'kmeans'})}"
             )
         if self.metadata_path(model_id).exists():
             raise RegistryError(f"Model version already registered: {model_id.metadata_id}")
@@ -333,14 +337,16 @@ class ModelRegistry:
                 "Feature schema mismatch: caller expects "
                 f"{list(expected_feature_columns)} but model was trained on {expected_columns}"
             )
-        unknown = set(expected_columns) - set(FEATURE_COLUMNS)
-        if unknown:
-            raise RegistryError(
-                f"Registered feature columns are outside the current frozen schema: {sorted(unknown)}"
-            )
+        if model_id.model_name not in {"candidate-ranking", "candidate-segmentation"}:
+            unknown = set(expected_columns) - set(FEATURE_COLUMNS)
+            if unknown:
+                raise RegistryError(
+                    f"Registered feature columns are outside the current frozen schema: "
+                    f"{sorted(unknown)}"
+                )
         artifact_path = self.root / metadata["artifact"]["path"]
         estimator = joblib.load(artifact_path)
-        if not hasattr(estimator, "predict"):
+        if model_id.model_name != "candidate-segmentation" and not hasattr(estimator, "predict"):
             raise RegistryError(
                 f"Registered artifact for {model_id.metadata_id} is not a fitted estimator."
             )
