@@ -30,10 +30,16 @@ from ml_project.api.schemas import (
     TrainingReadinessResponse,
 )
 from ml_project.capabilities import ranking, segmentation
-from ml_project.capabilities.retraining import training_eligibility
+from ml_project.capabilities.retraining import (
+    SUITABILITY_FINGERPRINT_UNCHANGED,
+    latest_successful_snapshot,
+    suitability_fingerprints,
+    training_eligibility,
+)
 from ml_project.config import is_durable_training_available
 from ml_project.feature_extraction import build_training_dataset
-from ml_project.models import Candidate, Job, JobCandidate
+from ml_project.model_registry import default_registry_root
+from ml_project.models import Candidate, Job, JobCandidate, TrainingJob
 from ml_project.training import outbox
 from ml_project.training.repository import (
     MODEL_TYPE_RANKING,
@@ -52,6 +58,56 @@ from ml_project.training.repository import (
 router = APIRouter(prefix="/training", tags=["training"])
 
 TRAINING_MODEL_TYPES = (MODEL_TYPE_SUITABILITY, MODEL_TYPE_RANKING, MODEL_TYPE_SEGMENTATION)
+
+#: Job states that still consume a worker attempt for their dataset fingerprint.
+ACTIVE_JOB_STATUSES = ("queued", "running")
+
+
+def _suitability_fingerprint_blocker(readiness: ModelTrainingReadinessResponse) -> str | None:
+    """Return the unchanged-fingerprint blocker text, if that is why training is denied."""
+    if readiness.model_type != MODEL_TYPE_SUITABILITY:
+        return None
+    if SUITABILITY_FINGERPRINT_UNCHANGED in readiness.blockers:
+        return SUITABILITY_FINGERPRINT_UNCHANGED
+    return None
+
+
+def _active_suitability_fingerprint(
+    session: Session, workspace_id: uuid.UUID, fingerprint: str | None
+) -> uuid.UUID | None:
+    """Return the id of an in-flight suitability job training on ``fingerprint``.
+
+    Closes the window between submission and completion in which the last
+    successful snapshot has not yet picked up the new data: a second submission
+    for the same unchanged dataset would queue duplicate training. Only
+    ``queued``/``running`` jobs are considered, so a retry after a failure is
+    still allowed.
+    """
+    if not fingerprint:
+        return None
+    return session.scalar(
+        select(TrainingJob.id).where(
+            TrainingJob.workspace_id == workspace_id,
+            TrainingJob.model_type == MODEL_TYPE_SUITABILITY,
+            TrainingJob.status.in_(ACTIVE_JOB_STATUSES),
+            TrainingJob.dataset_fingerprint == fingerprint,
+        )
+    )
+
+
+def _raise_training_conflict(
+    readiness: ModelTrainingReadinessResponse, *, reason: str | None = None
+) -> None:
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "capability": "training",
+            "model_type": readiness.model_type,
+            "can_train_now": False,
+            "blockers": readiness.blockers,
+            "reason": reason or readiness.reason,
+        },
+    )
 
 
 def _workspace_scoped_job(session: Session, workspace_id: uuid.UUID, job_id: uuid.UUID) -> Job:
@@ -80,6 +136,30 @@ def _assigned_candidates(
     return [association.candidate for association in associations]
 
 
+def _suitability_dataset_unchanged(
+    workspace_id: uuid.UUID,
+    *,
+    fingerprint: str,
+    legacy_fingerprint: str,
+) -> bool:
+    """True if this workspace's last successful run already used this data.
+
+    Resolves the registry exactly like the worker does (``_run_suitability``
+    passes ``default_registry_root()`` to ``retrain_suitability``) and compares
+    against the workspace-scoped latest verified snapshot, so one workspace's
+    snapshot can never block another workspace. The legacy, workspace-less
+    fingerprint is accepted as equal for snapshots registered before workspace
+    scoping was added, mirroring ``retrain_suitability``.
+    """
+    existing = latest_successful_snapshot(
+        default_registry_root(), workspace_id=workspace_id
+    )
+    if not existing:
+        return False
+    previous = existing.get("dataset_fingerprint")
+    return previous is not None and previous in {fingerprint, legacy_fingerprint}
+
+
 def _readiness_for_model_type(
     session: Session,
     workspace_id: uuid.UUID,
@@ -103,9 +183,23 @@ def _readiness_for_model_type(
         blockers = list(eligibility["blockers"])
         required_jobs = eligibility["minimums"]["job_groups"]
         required_pairs = eligibility["minimums"]["pairs"]
-        dataset_fingerprint = eligibility.get("dataset_fingerprint")
+        # Report the fingerprint with the exact implementation and workspace
+        # scope the worker uses (``_run_suitability`` -> ``retrain_suitability``),
+        # so a submitted job stores the fingerprint that will be re-evaluated
+        # at execution time instead of an empty value.
+        fingerprint, legacy_fingerprint = suitability_fingerprints(
+            dataset, workspace_id=workspace_id
+        )
+        dataset_fingerprint = fingerprint
+        if eligible and _suitability_dataset_unchanged(
+            workspace_id,
+            fingerprint=fingerprint,
+            legacy_fingerprint=legacy_fingerprint,
+        ):
+            blockers.append(SUITABILITY_FINGERPRINT_UNCHANGED)
+            eligible = False
         if not eligible:
-            reason = "; ".join(blockers) or "Dataset does not meet the suitability training gate."
+            reason = "; ".join(blockers)
         else:
             reason = "Dataset meets the suitability training gate."
     elif model_type == MODEL_TYPE_RANKING:
@@ -173,6 +267,16 @@ def submit_training_job(
     durable = is_durable_training_available()
     readiness = _readiness_for_model_type(session, payload.workspace_id, payload.model_type, durable=durable)
     if not readiness.can_train_now:
+        fingerprint_blocker = _suitability_fingerprint_blocker(readiness)
+        if fingerprint_blocker is not None:
+            _raise_training_conflict(
+                readiness,
+                reason=(
+                    f"{fingerprint_blocker} Submitting again would train on the same "
+                    "dataset and would not produce a new model; add or re-review "
+                    "labelled pairs before retraining."
+                ),
+            )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
@@ -182,6 +286,21 @@ def submit_training_job(
                 "blockers": readiness.blockers,
                 "reason": readiness.reason,
             },
+        )
+
+    # Suitability training is deterministic on its dataset fingerprint, so a
+    # job already training this exact data makes a second job redundant.
+    active_job_id = _active_suitability_fingerprint(
+        session, payload.workspace_id, readiness.dataset_fingerprint
+    )
+    if active_job_id is not None:
+        _raise_training_conflict(
+            readiness,
+            reason=(
+                "A suitability training job for this unchanged dataset is already "
+                f"in progress (job {active_job_id}); wait for it to finish before "
+                "submitting again."
+            ),
         )
 
     idempotency_key = f"training:{payload.workspace_id}:{payload.model_type}:{uuid.uuid4()}"

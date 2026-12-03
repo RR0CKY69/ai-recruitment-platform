@@ -42,6 +42,12 @@ MIN_RELEVANCE_LEVELS = 2
 
 RETRAIN_COMMAND = "python scripts/retrain_suitability.py --workspace-id <workspace_uuid>"
 
+#: Blocker text used both before submission (API readiness) and during execution
+#: (worker), so the two paths report the identical deterministic condition.
+SUITABILITY_FINGERPRINT_UNCHANGED = (
+    "The eligible dataset fingerprint has not changed since the last successful run."
+)
+
 _VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-[A-Za-z0-9._-]+)?$")
 
 
@@ -108,6 +114,21 @@ def next_version(registry: ModelRegistry, model_name: str = suitability.MODEL_NA
     return candidate
 
 
+def suitability_fingerprints(
+    dataset: TrainingDataset, *, workspace_id: Any | None = None
+) -> tuple[str, str]:
+    """Return ``(workspace_scoped, legacy)`` fingerprints for ``dataset``.
+
+    The workspace-scoped value is what the worker computes at execution time.
+    The legacy value (no workspace scope) is also returned so snapshots
+    registered before workspace scoping are still recognized as unchanged.
+    """
+    return (
+        dataset_fingerprint(dataset, workspace_id=workspace_id),
+        dataset_fingerprint(dataset),
+    )
+
+
 def retrain_suitability(
     session: Session,
     *,
@@ -139,15 +160,14 @@ def retrain_suitability(
         or 0
     )
     existing = latest_successful_snapshot(registry_root, workspace_id=workspace_id)
-    fingerprint = dataset_fingerprint(dataset, workspace_id=workspace_id)
-    legacy_fingerprint = dataset_fingerprint(dataset)
+    fingerprint, legacy_fingerprint = suitability_fingerprints(
+        dataset, workspace_id=workspace_id
+    )
     if existing and existing.get("dataset_fingerprint") in {
         fingerprint,
         legacy_fingerprint,
     }:
-        raise RetrainingNotEligible(
-            ["The eligible dataset fingerprint has not changed since the last successful run."]
-        )
+        raise RetrainingNotEligible([SUITABILITY_FINGERPRINT_UNCHANGED])
 
     registry = ModelRegistry(registry_root)
     model_version = version or next_version(registry)
