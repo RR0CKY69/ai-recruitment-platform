@@ -14,7 +14,7 @@ real committed transactions to exercise:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -29,6 +29,7 @@ from ml_project.models import (
     WorkspaceMember,
 )
 from ml_project.security import hash_password
+from ml_project.training.outbox import QueuedMessage
 from ml_project.training.repository import (
     OUTBOX_EVENT_REQUEUED,
     JobNotRequeueable,
@@ -78,22 +79,28 @@ def _cleanup(factory, workspace_id: UUID | None) -> None:
     with factory.begin() as session:
         user_ids = list(
             session.scalars(
-                select(WorkspaceMember.user_id).where(
-                    WorkspaceMember.workspace_id == workspace_id
+                select(WorkspaceMember.__table__.c.user_id).where(
+                    WorkspaceMember.__table__.c.workspace_id == workspace_id
                 )
             ).all()
         )
-        session.execute(delete(TrainingJob).where(TrainingJob.workspace_id == workspace_id))
+        session.execute(
+            delete(TrainingJob).where(
+                TrainingJob.__table__.c.workspace_id == workspace_id
+            )
+        )
         session.execute(
             delete(TrainingOutbox).where(
-                TrainingOutbox.aggregate_id.in_(
-                    select(TrainingJob.id).where(TrainingJob.workspace_id == workspace_id)
+                TrainingOutbox.__table__.c.aggregate_id.in_(
+                    select(TrainingJob.__table__.c.id).where(
+                        TrainingJob.__table__.c.workspace_id == workspace_id
+                    )
                 )
             )
         )
-        session.execute(delete(Workspace).where(Workspace.id == workspace_id))
+        session.execute(delete(Workspace).where(Workspace.__table__.c.id == workspace_id))
         if user_ids:
-            session.execute(delete(User).where(User.id.in_(user_ids)))
+            session.execute(delete(User).where(User.__table__.c.id.in_(user_ids)))
 
 
 def _claim(factory, job_id: UUID):
@@ -103,9 +110,13 @@ def _claim(factory, job_id: UUID):
         return None if claimed is None else claimed.id
 
 
-def _status(factory, job_id: UUID) -> str:
+def _status(factory, job_id: UUID) -> str | None:
     with factory() as session:
-        return session.scalar(select(TrainingJob.status).where(TrainingJob.id == job_id))
+        return session.scalar(
+            select(TrainingJob.__table__.c.status).where(
+                TrainingJob.__table__.c.id == job_id
+            )
+        )
 
 
 @pytest.fixture
@@ -123,10 +134,11 @@ def training_workspace(postgres_concurrency_client):
 def _new_job(factory, workspace_id: UUID) -> UUID:
     with factory.begin() as session:
         user_id = session.scalar(
-            select(WorkspaceMember.user_id).where(
-                WorkspaceMember.workspace_id == workspace_id
+            select(WorkspaceMember.__table__.c.user_id).where(
+                WorkspaceMember.__table__.c.workspace_id == workspace_id
             )
         )
+        assert user_id is not None
         job = TrainingJob(
             workspace_id=workspace_id,
             requested_by_id=user_id,
@@ -177,7 +189,7 @@ def test_concurrent_workers_claim_exactly_once(training_workspace):
     workers = 8
     barrier = Barrier(workers)
 
-    def attempt(_index: int):
+    def attempt():
         barrier.wait(timeout=15)
         try:
             return _claim(factory, job_id)
@@ -185,7 +197,8 @@ def test_concurrent_workers_claim_exactly_once(training_workspace):
             return f"error: {exc}"
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        results = list(executor.map(attempt, range(workers)))
+        futures = [executor.submit(attempt) for _ in range(workers)]
+        results = [future.result() for future in futures]
 
     winners = [result for result in results if result == job_id]
     assert len(winners) == 1, results
@@ -212,7 +225,10 @@ def test_concurrent_workers_claim_distinct_jobs(training_workspace):
         running = session.scalar(
             select(func.count())
             .select_from(TrainingJob)
-            .where(TrainingJob.id.in_(job_ids), TrainingJob.status == "running")
+            .where(
+                TrainingJob.__table__.c.id.in_(job_ids),
+                TrainingJob.__table__.c.status == "running",
+            )
         )
     assert running == len(job_ids)
 
@@ -231,7 +247,7 @@ def test_refreshed_heartbeat_keeps_job_from_being_recovered(training_workspace):
     # Pretend 10 minutes elapsed and the worker heartbeat thread fired.
     with factory.begin() as session:
         job = session.get(TrainingJob, job_id)
-        job.started_at = datetime.now(timezone.utc) - timedelta(minutes=10)
+        job.started_at = datetime.now(UTC) - timedelta(minutes=10)
         refresh_heartbeat(session, job)
 
     with factory.begin() as session:
@@ -248,7 +264,7 @@ def test_expired_lease_is_recovered_to_queued(training_workspace):
     # Simulate a crash: heartbeat stopped long ago.
     with factory.begin() as session:
         job = session.get(TrainingJob, job_id)
-        job.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        job.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
 
     with factory.begin() as session:
         recovered = requeue_expired_jobs(session)
@@ -261,8 +277,8 @@ def test_expired_lease_is_recovered_to_queued(training_workspace):
         assert job.lease_duration_seconds is None
         requeue_rows = session.scalars(
             select(TrainingOutbox).where(
-                TrainingOutbox.aggregate_id == job_id,
-                TrainingOutbox.event_type == OUTBOX_EVENT_REQUEUED,
+                TrainingOutbox.__table__.c.aggregate_id == job_id,
+                TrainingOutbox.__table__.c.event_type == OUTBOX_EVENT_REQUEUED,
             )
         ).all()
         assert len(requeue_rows) == 1
@@ -302,7 +318,7 @@ def test_expired_attempt_cannot_complete_a_recovered_job(training_workspace):
     # A stalls past its lease.
     with factory.begin() as session:
         job = session.get(TrainingJob, job_id)
-        job.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        job.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
 
     with factory.begin() as session:
         requeue_expired_jobs(session)
@@ -319,7 +335,7 @@ def test_expired_attempt_cannot_complete_a_recovered_job(training_workspace):
         # Fencing contract: a worker only completes while its own attempt holds
         # the lease. A's attempt id no longer matches, so it must abort.
         # Model that by forcing A's view to be the old (expired) attempt.
-        stale.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        stale.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
         session.flush()
         assert is_lease_expired(stale) is True
 
@@ -338,7 +354,7 @@ def test_fencing_blocks_stale_failure_from_incrementing_retry(training_workspace
 
     with factory.begin() as session:
         job = session.get(TrainingJob, job_id)
-        job.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        job.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
         # A stale attempt that lost its lease must not call fail_training_job.
         assert is_lease_expired(job) is True
 
@@ -404,7 +420,7 @@ def test_concurrent_requeue_sweeps_do_not_duplicate_intents(training_workspace):
     _claim(factory, job_id)
     with factory.begin() as session:
         job = session.get(TrainingJob, job_id)
-        job.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        job.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
 
     barrier = Barrier(2)
 
@@ -419,8 +435,8 @@ def test_concurrent_requeue_sweeps_do_not_duplicate_intents(training_workspace):
     with factory() as session:
         requeue_rows = session.scalars(
             select(TrainingOutbox).where(
-                TrainingOutbox.aggregate_id == job_id,
-                TrainingOutbox.event_type == OUTBOX_EVENT_REQUEUED,
+                TrainingOutbox.__table__.c.aggregate_id == job_id,
+                TrainingOutbox.__table__.c.event_type == OUTBOX_EVENT_REQUEUED,
             )
         ).all()
         # Both sweeps may insert (the second sees the job already queued and
@@ -483,6 +499,7 @@ def test_heartbeat_thread_keeps_lease_alive_during_long_training(
         recovered_during_training = []
 
         def slow_training(job, session):
+            assert session.get(TrainingJob, job.id) is not None
             # Extend the attempt's lease so recovery judges it by heartbeat.
             with factory.begin() as s:
                 row = s.get(TrainingJob, job.id)
@@ -515,16 +532,11 @@ def test_heartbeat_thread_keeps_lease_alive_during_long_training(
 
         monkeypatch.setattr(worker_module, "claim_training_job", short_claim)
 
-        class _Message:
-            message_id = "pg-heartbeat"
-            topic = "training-jobs"
-            payload = {"job_id": str(job_id), "workspace_id": str(workspace_id)}
-            acknowledged = False
-
-            def acknowledge(self):
-                self.acknowledged = True
-
-        message = _Message()
+        message = QueuedMessage(
+            message_id="pg-heartbeat",
+            topic="training-jobs",
+            payload={"job_id": str(job_id), "workspace_id": str(workspace_id)},
+        )
         process_message(message, factory, max_retries=3)
 
         assert recovered_during_training == [], recovered_during_training

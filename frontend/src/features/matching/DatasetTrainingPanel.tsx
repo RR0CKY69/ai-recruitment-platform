@@ -1,12 +1,16 @@
 import type { DatasetAvailability } from './aiApi'
 import {
+  clearTrainingHistory,
   submitAllEligibleModels,
   fetchTrainingHistory,
   fetchTrainingJob,
+  fetchTrainingReadiness,
   type TrainingJob,
   type TrainingJobStatus,
 } from '../ml-models/api'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { getApiErrorMessage } from '../../lib/apiErrors'
 
 /** Poll interval while a job is queued or running. */
 const POLL_INTERVAL_MS = 3000
@@ -73,7 +77,13 @@ interface TrainingNotification {
   message: string
 }
 
-export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvailability }) {
+export default function DatasetTrainingPanel({
+  dataset,
+  historyRefreshToken = 0,
+}: {
+  dataset: DatasetAvailability
+  historyRefreshToken?: number
+}) {
   const {
     current,
     comparison,
@@ -86,9 +96,18 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
     retraining.training_supported === true &&
     retraining.available === true &&
     dataset.eligibility.eligible === true
+  const queryClient = useQueryClient()
+  const readinessQuery = useQuery({
+    queryKey: ['training-readiness', dataset.workspace_id],
+    queryFn: () => fetchTrainingReadiness(dataset.workspace_id),
+    enabled: !!dataset.workspace_id,
+  })
+  const backendCanTrain =
+    readinessQuery.data?.models.some((model) => model.can_train_now) === true
 
   const [trainingJobs, setTrainingJobs] = useState<TrainingJobEntry[]>([])
   const [submitting, setSubmitting] = useState(false)
+  const [clearing, setClearing] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [notifications, setNotifications] = useState<TrainingNotification[]>([])
 
@@ -160,7 +179,7 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
     }
     setTrainingJobs([])
     void refreshJobs()
-  }, [workspaceId, refreshJobs])
+  }, [workspaceId, historyRefreshToken, refreshJobs])
 
   // Track which job ids are still in a non-terminal state.
   const inFlightIds = trainingJobs
@@ -204,6 +223,12 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
           if (isTerminal(job.status)) {
             // Stop polling this id and reconcile with the server history.
             void refreshJobs()
+            void queryClient.invalidateQueries({
+              queryKey: ['training-readiness', workspaceId],
+            })
+            void queryClient.invalidateQueries({
+              queryKey: ['ai-capabilities', workspaceId],
+            })
           }
         } catch (error: any) {
           const status = error?.response?.status
@@ -240,13 +265,23 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
     // ``inFlightKey`` is the stable identity of the polling set; the array
     // itself is rebuilt on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, inFlightKey, refreshJobs])
+  }, [workspaceId, inFlightKey, refreshJobs, queryClient])
 
   const handleTrainAll = async () => {
     if (!canTrain || !dataset.workspace_id) return
     setSubmitting(true)
     setSubmitError(null)
     try {
+      const readiness = await fetchTrainingReadiness(dataset.workspace_id)
+      queryClient.setQueryData(['training-readiness', dataset.workspace_id], readiness)
+      if (!readiness.models.some((model) => model.can_train_now)) {
+        await refreshJobs()
+        setSubmitError(
+          readiness.models.find((model) => model.model_type === 'suitability')?.reason ??
+            'The backend does not currently report an eligible model.'
+        )
+        return
+      }
       const submitted = await submitAllEligibleModels(dataset.workspace_id)
       // Show the accepted jobs immediately (queued), then refresh from the
       // server so the list is authoritative and complete.
@@ -270,16 +305,54 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
         })
       }
       await refreshJobs()
-    } catch (error: any) {
-      setSubmitError(
-        error?.response?.data?.detail ||
-          error?.message ||
-          'Training could not be started.'
-      )
+      void queryClient.invalidateQueries({
+        queryKey: ['training-readiness', dataset.workspace_id],
+      })
+    } catch (error: unknown) {
+      setSubmitError(getApiErrorMessage(error, 'Training could not be started.'))
+      await refreshJobs()
+      void queryClient.invalidateQueries({
+        queryKey: ['training-readiness', dataset.workspace_id],
+      })
     } finally {
       if (mountedRef.current) setSubmitting(false)
     }
   }
+
+  const handleClearHistory = async () => {
+    if (!dataset.workspace_id || clearing) return
+    const confirmed = window.confirm(
+      'Clear failed training attempts and queued attempts that have not started for this workspace? ' +
+        'Queued attempts will be cancelled and hidden from active history, and their pending outbox events will be cancelled. ' +
+        'Running jobs, succeeded jobs, model artifacts, registered models, jobs, candidates, evaluations, labels, and datasets will not be changed.'
+    )
+    if (!confirmed) return
+
+    setClearing(true)
+    setSubmitError(null)
+    try {
+      const result = await clearTrainingHistory(dataset.workspace_id)
+      notify({
+        tone: 'info',
+        message: `Archived ${result.archived_queued_jobs} queued and ${result.archived_failed_jobs} failed training attempt(s).`,
+      })
+      await refreshJobs()
+      void queryClient.invalidateQueries({
+        queryKey: ['training-readiness', dataset.workspace_id],
+      })
+      void queryClient.invalidateQueries({
+        queryKey: ['ai-capabilities', dataset.workspace_id],
+      })
+    } catch (error: unknown) {
+      setSubmitError(getApiErrorMessage(error, 'Training history could not be cleared.'))
+    } finally {
+      if (mountedRef.current) setClearing(false)
+    }
+  }
+
+  const hasClearableJobs = trainingJobs.some(
+    (job) => job.status === 'queued' || job.status === 'failed'
+  )
 
   return (
     <section
@@ -404,6 +477,7 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
                 className="matching-training-job"
               >
                 <span>{job.model_type}</span>
+                <span className="matching-training-job-id">{job.id}</span>
                 <span
                   data-testid={`training-job-status-${job.id}`}
                   className={`status-pill ${statusTone(job.status)}`}
@@ -467,12 +541,26 @@ export default function DatasetTrainingPanel({ dataset }: { dataset: DatasetAvai
           <button
             type="button"
             className="button-primary"
-            disabled={!canTrain || submitting}
+            disabled={!canTrain || !backendCanTrain || submitting || readinessQuery.isLoading}
             onClick={handleTrainAll}
           >
             {submitting ? 'Starting…' : 'Train all eligible models'}
           </button>
-          {submitError && <p className="matching-training-error">{submitError}</p>}
+          {hasClearableJobs && (
+            <button
+              type="button"
+              className="button-secondary"
+              disabled={clearing}
+              onClick={handleClearHistory}
+            >
+              {clearing ? 'Clearing…' : 'Clear Training History'}
+            </button>
+          )}
+          {submitError && (
+            <p role="alert" className="matching-training-error">
+              {submitError}
+            </p>
+          )}
           {!canTrain &&
             retraining.training_supported !== true && (
               <p>

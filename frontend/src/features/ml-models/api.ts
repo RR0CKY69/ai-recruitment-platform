@@ -78,6 +78,14 @@ export interface TrainingJob {
   artifact_reference: string | null
   retry_count: number
   error_details: string | null
+  archived_at?: string | null
+  archived_from_status?: string | null
+}
+
+export interface TrainingHistoryArchiveResponse {
+  archived_queued_jobs: number
+  archived_failed_jobs: number
+  cancelled_outbox_events: number
 }
 
 export interface SubmitTrainingResponse {
@@ -139,6 +147,16 @@ export async function fetchTrainingHistory(workspaceId: string): Promise<Trainin
     params: { workspace_id: workspaceId },
   })
   return data.jobs
+}
+
+export async function clearTrainingHistory(
+  workspaceId: string
+): Promise<TrainingHistoryArchiveResponse> {
+  const { data } = await apiClient.post<TrainingHistoryArchiveResponse>(
+    '/training/jobs/clear-history',
+    { workspace_id: workspaceId, confirmed: true },
+  )
+  return data
 }
 
 export async function fetchTrainingReadiness(workspaceId: string): Promise<TrainingReadinessResponse> {

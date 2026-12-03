@@ -1,9 +1,32 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
 
 import DatasetTrainingPanel from './DatasetTrainingPanel'
 import type { DatasetAvailability } from './aiApi'
+
+vi.mock('../ml-models/api', () => ({
+  clearTrainingHistory: vi.fn(),
+  fetchTrainingHistory: vi.fn().mockResolvedValue([]),
+  fetchTrainingJob: vi.fn(),
+  fetchTrainingReadiness: vi.fn().mockResolvedValue({
+    workspace_id: 'workspace-1',
+    durable_training_available: false,
+    models: [],
+  }),
+  submitAllEligibleModels: vi.fn(),
+}))
+
+function renderPanel(element: ReactElement) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  })
+  return render(
+    <QueryClientProvider client={client}>{element}</QueryClientProvider>
+  )
+}
 
 const dataset: DatasetAvailability = {
   workspace_id: 'workspace-1',
@@ -76,7 +99,7 @@ const dataset: DatasetAvailability = {
 
 test('dataset panel separates current availability from the last training snapshot', async () => {
   const user = userEvent.setup()
-  render(<DatasetTrainingPanel dataset={dataset} />)
+  renderPanel(<DatasetTrainingPanel dataset={dataset} />)
 
   expect(screen.getByTestId('available-jobs')).toHaveTextContent('74')
   expect(screen.getByTestId('eligible-jobs')).toHaveTextContent('41')
@@ -95,7 +118,7 @@ test('dataset panel separates current availability from the last training snapsh
 
 test('dataset panel explains blockers instead of offering retraining', async () => {
   const user = userEvent.setup()
-  render(
+  renderPanel(
     <DatasetTrainingPanel
       dataset={{
         ...dataset,
@@ -123,7 +146,7 @@ test('dataset panel explains blockers instead of offering retraining', async () 
 
 test('dataset panel reports when no successful training run is registered', async () => {
   const user = userEvent.setup()
-  render(
+  renderPanel(
     <DatasetTrainingPanel
       dataset={{
         ...dataset,

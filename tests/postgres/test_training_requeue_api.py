@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from uuid import UUID
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
@@ -14,8 +15,6 @@ DURABLE_ENV = "ML_DURABLE_TRAINING_ENABLED"
 def _seed_queued_job(factory) -> tuple[UUID, UUID, UUID]:
     """Insert a workspace-scoped job directly; returns (workspace, job, user)."""
     from tests.postgres.test_training_api import _add_user, _seed_workspace
-
-    from uuid import uuid4
 
     suffix = uuid4().hex
     user = _add_user(factory, f"requeue-{suffix}@example.test")
@@ -113,11 +112,9 @@ def test_requeue_endpoint_rejects_active_lease(postgres_client, monkeypatch):
 def test_requeue_endpoint_is_workspace_scoped(postgres_client, monkeypatch):
     monkeypatch.setenv(DURABLE_ENV, "true")
     client, factory = postgres_client
-    _workspace_id, job_id, _user_id = _seed_queued_job(factory)
+    _, job_id, _ = _seed_queued_job(factory)
 
     from tests.postgres.test_training_api import _add_user, _seed_workspace
-
-    from uuid import uuid4
 
     other = _add_user(factory, f"requeue-other-{uuid4().hex}@example.test")
     other_ws = _seed_workspace(factory, other, f"requeue-other-ws-{uuid4().hex}", jobs=1)
@@ -138,12 +135,11 @@ def test_requeue_endpoint_recovers_expired_lease(postgres_client, monkeypatch):
     workspace_id, job_id, user_id = _seed_queued_job(factory)
 
     with factory.begin() as session:
-        from datetime import datetime, timedelta, timezone
-
         from ml_project.training.repository import claim_training_job
 
         claimed = claim_training_job(session, job_id)
-        claimed.heartbeat_at = datetime.now(timezone.utc) - timedelta(hours=2)
+        assert claimed is not None
+        claimed.heartbeat_at = datetime.now(UTC) - timedelta(hours=2)
 
     with factory() as session:
         from ml_project.models import User

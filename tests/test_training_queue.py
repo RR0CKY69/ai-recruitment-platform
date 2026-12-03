@@ -17,43 +17,66 @@ No network access is required: the SDK client is replaced with a recorder.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
+from typing import Any
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session, sessionmaker
 
+from ml_project.models import Base
 from ml_project.training import outbox
 from ml_project.training.worker import Worker
+
 
 class _RecordingClient:
     """Captures the arguments the consumer/publisher would hand the SDK."""
 
-    def __init__(self, deliveries=None, raise_on_poll=None):
-        self.sent: list[tuple[str, dict, str | None]] = []
-        self.polls: list[tuple[str, str, int, float]] = []
+    def __init__(
+        self,
+        deliveries: list[Any] | None = None,
+        raise_on_poll: BaseException | None = None,
+    ) -> None:
+        self.sent: list[tuple[str, dict[str, Any], str | None]] = []
+        self.polls: list[tuple[str, str, int, float | None]] = []
         self.acknowledged: list[str] = []
-        self._deliveries = deliveries or []
+        self._deliveries = deliveries if deliveries is not None else []
         self._raise_on_poll = raise_on_poll
 
-    def send(self, topic, payload, idempotency_key=None):
+    def send(
+        self, topic: str, payload: dict[str, Any], idempotency_key: str | None = None
+    ) -> str:
         self.sent.append((topic, payload, idempotency_key))
         return "msg-1"
 
-    def poll(self, topic, consumer_group, *, limit=1, lease_duration=None):
+    def poll(
+        self,
+        topic: str,
+        consumer_group: str,
+        *,
+        limit: int = 1,
+        lease_duration: float | None = None,
+    ) -> list[Any]:
         self.polls.append((topic, consumer_group, limit, lease_duration))
         if self._raise_on_poll is not None:
             raise self._raise_on_poll
         return list(self._deliveries)
 
-    def acknowledge(self, message):
+    def acknowledge(self, message: Any) -> None:
         self.acknowledged.append(message.message_id)
 
-    def extend_lease(self, message, duration):
-        return None
+    def extend_lease(self, message: Any, duration: float) -> None:
+        del message, duration
 
 
-def _delivery(message_id="msg-abc", payload=None, delivery_count=1):
+def _delivery(
+    message_id: str = "msg-abc",
+    payload: dict[str, str] | None = None,
+    delivery_count: int = 1,
+) -> Any:
     message = SimpleNamespace(
         message_id=message_id,
         payload=payload or {"job_id": str(uuid4()), "workspace_id": str(uuid4())},
@@ -186,8 +209,8 @@ def test_old_queue_client_raises_deployment_resolution_error_without_deployment_
     monkeypatch.delenv("VERCEL_QUEUE_TOKEN", raising=False)
     monkeypatch.setenv("VERCEL_REGION", "iad1")
 
-    from vercel.queue.sync import QueueClient
     from vercel.queue import DeploymentResolutionError
+    from vercel.queue.sync import QueueClient
 
     client = QueueClient(region="iad1", token="dummy-token")
     # ``poll`` is a generator: consume it to actually run the request path.
@@ -207,9 +230,9 @@ def test_fixed_queue_client_does_not_require_deployment_id(monkeypatch):
     monkeypatch.delenv("VERCEL_QUEUE_TOKEN", raising=False)
     monkeypatch.setenv("VERCEL_REGION", "iad1")
 
-    from vercel.queue.sync import QueueClient
     from vercel.queue import ALL_DEPLOYMENTS
     from vercel.queue._internal.errors import DeploymentResolutionError
+    from vercel.queue.sync import QueueClient
 
     client = QueueClient(region="iad1", token="dummy-token", deployment=ALL_DEPLOYMENTS)
     with pytest.raises(Exception) as exc_info:
@@ -253,10 +276,17 @@ def test_consumer_accepts_delivery_and_acknowledges_it(monkeypatch):
 
 
 class _FailingPublisher(outbox.OutboxPublisher):
-    def __init__(self):
+    def __init__(self) -> None:
         self.calls = 0
 
-    def publish(self, *, topic, payload, idempotency_key=None):
+    def publish(
+        self,
+        *,
+        topic: str,
+        payload: dict[str, Any],
+        idempotency_key: str | None = None,
+    ) -> str | None:
+        del topic, payload, idempotency_key
         self.calls += 1
         raise RuntimeError("queue unreachable")
 
@@ -339,9 +369,10 @@ def test_publish_outbox_entry_reports_message_id_on_success():
 # ---------------------------------------------------------------------------
 
 
-def _worker(monkeypatch, consumer):
-    worker = Worker(session_factory=lambda: None, consumer=consumer)
-    return worker
+def _worker(
+    consumer: outbox.QueueConsumer, session_factory: Callable[[], Session]
+) -> Worker:
+    return Worker(session_factory=session_factory, consumer=consumer)
 
 
 def test_worker_poll_failure_is_logged_and_does_not_kill_the_loop(monkeypatch):
@@ -353,7 +384,7 @@ def test_worker_poll_failure_is_logged_and_does_not_kill_the_loop(monkeypatch):
         )
     )
     monkeypatch.setattr(consumer, "_get_client", lambda: recorder)
-    worker = _worker(monkeypatch, consumer)
+    worker = _worker(consumer, sessionmaker())
 
     with _capture_log_records("ml_project.training.worker", logging.ERROR) as records:
         assert worker.run_once() is False
@@ -366,26 +397,37 @@ def test_worker_poll_failure_is_logged_and_does_not_kill_the_loop(monkeypatch):
     assert any("RuntimeError" in m for m in messages)
 
 
-def test_worker_logs_message_receipt_with_job_id(monkeypatch):
+def test_worker_logs_message_receipt_with_job_id():
     job_id = uuid4()
-    consumer = outbox.LocalQueueConsumer()
+    class _RecordingLocalConsumer(outbox.LocalQueueConsumer):
+        def __init__(self) -> None:
+            self.acknowledged: list[str] = []
+
+        def acknowledge(self, message_id: str) -> None:
+            self.acknowledged.append(message_id)
+
+    consumer = _RecordingLocalConsumer()
     outbox.reset_local_bus()
-    outbox.LocalOutboxPublisher().publish(
+    message_id = outbox.LocalOutboxPublisher().publish(
         topic="training-jobs",
         payload={"job_id": str(job_id), "workspace_id": str(uuid4())},
         idempotency_key=str(job_id),
     )
-    worker = _worker(monkeypatch, consumer)
+    assert message_id is not None
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+    worker = _worker(consumer, session_factory)
 
-    # The job does not exist in this (None) session factory, so the message is
-    # acknowledged and skipped -- but the receipt must still be logged.
-    with _capture_log_records("ml_project.training.worker", logging.INFO) as records:
-        try:
+    # The job does not exist in this database, so the message is acknowledged
+    # and skipped -- but the receipt must still be logged.
+    try:
+        with _capture_log_records("ml_project.training.worker", logging.INFO) as records:
             worker.run_once()
-        except BaseException:
-            pass
-
-    outbox.reset_local_bus()
+        assert consumer.acknowledged == [message_id]
+    finally:
+        outbox.reset_local_bus()
+        engine.dispose()
     messages = [r.getMessage() for r in records]
     assert any("training.message_received" in m for m in messages)
     assert any(str(job_id) in m for m in messages)

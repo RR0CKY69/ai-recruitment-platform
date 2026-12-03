@@ -32,7 +32,7 @@ def _outbox_topic() -> str:
     return get_training_topic()
 
 TRAINING_JOB_STATUSES = frozenset({"queued", "running", "succeeded", "failed", "cancelled"})
-OUTBOX_STATUSES = frozenset({"pending", "published", "failed"})
+OUTBOX_STATUSES = frozenset({"pending", "published", "failed", "cancelled"})
 
 MODEL_TYPE_SUITABILITY = "suitability"
 MODEL_TYPE_RANKING = "ranking"
@@ -128,6 +128,7 @@ def list_training_jobs(
     *,
     status: str | None = None,
     model_type: str | None = None,
+    include_archived: bool = False,
     limit: int = 50,
     offset: int = 0,
 ) -> list[TrainingJob]:
@@ -137,12 +138,84 @@ def list_training_jobs(
         .where(TrainingJob.workspace_id == workspace_id)
         .order_by(TrainingJob.created_at.desc(), TrainingJob.id.desc())
     )
+    if not include_archived:
+        statement = statement.where(TrainingJob.archived_at.is_(None))
     if status is not None:
         statement = statement.where(TrainingJob.status == status)
     if model_type is not None:
         statement = statement.where(TrainingJob.model_type == model_type)
     statement = statement.limit(limit).offset(offset)
     return list(session.scalars(statement).all())
+
+
+def archive_training_jobs(session: Session, workspace_id: UUID) -> dict[str, int]:
+    """Archive failed and not-yet-started jobs and retire their pending outbox rows.
+
+    The conditional updates serialize with the worker's queued -> running claim:
+    whichever transaction changes the queued status first wins. Running and
+    succeeded jobs are never selected or modified.
+    """
+    now = _utc_now()
+    queued_ids = list(
+        session.scalars(
+            update(TrainingJob)
+            .where(
+                TrainingJob.workspace_id == workspace_id,
+                TrainingJob.status == "queued",
+                TrainingJob.archived_at.is_(None),
+            )
+            .values(
+                status="cancelled",
+                completed_at=now,
+                heartbeat_at=None,
+                lease_duration_seconds=None,
+                archived_at=now,
+                archived_from_status="queued",
+                updated_at=now,
+            )
+            .returning(TrainingJob.id)
+        )
+    )
+    failed_ids = list(
+        session.scalars(
+            update(TrainingJob)
+            .where(
+                TrainingJob.workspace_id == workspace_id,
+                TrainingJob.status == "failed",
+                TrainingJob.archived_at.is_(None),
+            )
+            .values(
+                archived_at=now,
+                archived_from_status="failed",
+                updated_at=now,
+            )
+            .returning(TrainingJob.id)
+        )
+    )
+    archived_ids = queued_ids + failed_ids
+    cancelled_outbox = 0
+    if archived_ids:
+        result = session.execute(
+            update(TrainingOutbox)
+            .where(
+                TrainingOutbox.aggregate_type == "training_job",
+                TrainingOutbox.aggregate_id.in_(archived_ids),
+                TrainingOutbox.status == "pending",
+            )
+            .values(
+                status="cancelled",
+                last_error="Cancelled because the training attempt was archived.",
+                updated_at=now,
+            )
+        )
+        cancelled_outbox = result.rowcount or 0
+
+    session.flush()
+    return {
+        "archived_queued_jobs": len(queued_ids),
+        "archived_failed_jobs": len(failed_ids),
+        "cancelled_outbox_events": cancelled_outbox,
+    }
 
 
 def claim_training_job(

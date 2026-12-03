@@ -22,6 +22,8 @@ from ml_project.api.dependencies import (
 )
 from ml_project.api.schemas import (
     ModelTrainingReadinessResponse,
+    TrainingHistoryArchiveRequest,
+    TrainingHistoryArchiveResponse,
     TrainingJobListResponse,
     TrainingJobResponse,
     TrainingJobSubmitAllRequest,
@@ -47,6 +49,7 @@ from ml_project.training.repository import (
     MODEL_TYPE_SUITABILITY,
     JobNotRequeueable,
     TrainingJobNotFound,
+    archive_training_jobs,
     create_training_job_and_outbox,
     get_training_job,
     job_is_requeueable,
@@ -406,6 +409,22 @@ def submit_all_eligible_models(
 
 
 @router.post(
+    "/jobs/clear-history",
+    response_model=TrainingHistoryArchiveResponse,
+)
+def clear_training_history(
+    payload: TrainingHistoryArchiveRequest,
+    session: Annotated[Session, Depends(get_api_session)],
+    user: Annotated[Any, Depends(get_current_user)],
+) -> TrainingHistoryArchiveResponse:
+    """Archive failed and queued attempts without touching training data."""
+    require_workspace_membership(session, user, payload.workspace_id)
+    result = archive_training_jobs(session, payload.workspace_id)
+    session.commit()
+    return TrainingHistoryArchiveResponse(**result)
+
+
+@router.post(
     "/jobs/{job_id}/requeue",
     response_model=TrainingJobSubmitResponse,
     status_code=status.HTTP_202_ACCEPTED,
@@ -500,6 +519,8 @@ def get_training_job_status(
         artifact_reference=job.artifact_reference,
         retry_count=job.retry_count,
         error_details=job.error_details,
+        archived_at=job.archived_at,
+        archived_from_status=job.archived_from_status,
     )
 
 
@@ -510,6 +531,7 @@ def list_training_jobs_history(
     user: Annotated[Any, Depends(get_current_user)],
     status: Annotated[str | None, Query()] = None,
     model_type: Annotated[str | None, Query()] = None,
+    include_archived: Annotated[bool, Query()] = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> TrainingJobListResponse:
@@ -520,6 +542,7 @@ def list_training_jobs_history(
         workspace_id,
         status=status,
         model_type=model_type,
+        include_archived=include_archived,
         limit=limit,
         offset=offset,
     )
@@ -539,6 +562,8 @@ def list_training_jobs_history(
                 artifact_reference=job.artifact_reference,
                 retry_count=job.retry_count,
                 error_details=job.error_details,
+                archived_at=job.archived_at,
+                archived_from_status=job.archived_from_status,
             )
             for job in jobs
         ]
@@ -558,6 +583,21 @@ def get_training_readiness(
         _readiness_for_model_type(session, workspace_id, model_type, durable=durable)
         for model_type in TRAINING_MODEL_TYPES
     ]
+    for model in models:
+        if not model.can_train_now:
+            continue
+        active_job_id = _active_suitability_fingerprint(
+            session,
+            workspace_id,
+            model.dataset_fingerprint,
+            model.model_type,
+        )
+        if active_job_id is not None:
+            model.can_train_now = False
+            model.reason = (
+                f"Training job {active_job_id} for this dataset is already queued or running."
+            )
+            model.blockers.append(model.reason)
     return TrainingReadinessResponse(
         workspace_id=workspace_id,
         durable_training_available=durable,

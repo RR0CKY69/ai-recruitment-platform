@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
 
 import DatasetTrainingPanel from './DatasetTrainingPanel'
 import type { DatasetAvailability } from './aiApi'
@@ -11,15 +13,38 @@ import type { TrainingJob, TrainingJobStatus } from '../ml-models/api'
 // mocked so the tests assert the exact request sequence.
 const fetchTrainingJob = vi.fn()
 const fetchTrainingHistory = vi.fn()
+const fetchTrainingReadiness = vi.fn()
+const clearTrainingHistory = vi.fn()
 const submitAllEligibleModels = vi.fn()
 
 vi.mock('../ml-models/api', () => ({
+  clearTrainingHistory: (...args: unknown[]) => clearTrainingHistory(...args),
   fetchTrainingJob: (...args: unknown[]) => fetchTrainingJob(...args),
   fetchTrainingHistory: (...args: unknown[]) => fetchTrainingHistory(...args),
+  fetchTrainingReadiness: (...args: unknown[]) => fetchTrainingReadiness(...args),
   submitAllEligibleModels: (...args: unknown[]) => submitAllEligibleModels(...args),
 }))
 
 const WORKSPACE_ID = 'workspace-1'
+
+function readiness(canTrain = true) {
+  return {
+    workspace_id: WORKSPACE_ID,
+    durable_training_available: true,
+    models: [{ model_type: 'suitability', can_train_now: canTrain, reason: 'ready' }],
+  }
+}
+
+function withQueryClient(element: ReactElement, client: QueryClient) {
+  return <QueryClientProvider client={client}>{element}</QueryClientProvider>
+}
+
+function renderPanel(element: ReactElement) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  })
+  return { ...render(withQueryClient(element, client)), client }
+}
 
 function baseDataset(overrides: Partial<DatasetAvailability> = {}): DatasetAvailability {
   return {
@@ -95,13 +120,17 @@ beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
   fetchTrainingJob.mockReset()
   fetchTrainingHistory.mockReset()
+  fetchTrainingReadiness.mockReset()
+  clearTrainingHistory.mockReset()
   submitAllEligibleModels.mockReset()
   fetchTrainingHistory.mockResolvedValue([])
+  fetchTrainingReadiness.mockResolvedValue(readiness())
 })
 
 afterEach(() => {
   cleanup()
   vi.clearAllTimers()
+  vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
@@ -135,7 +164,7 @@ describe('DatasetTrainingPanel durable training polling', () => {
       return job('job-1', serverStatus)
     })
 
-    render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
 
     // Initial history load discovers the queued job.
     await act(async () => {
@@ -172,7 +201,7 @@ describe('DatasetTrainingPanel durable training polling', () => {
 
   test('renders failed and cancelled as terminal states', async () => {
     fetchTrainingHistory.mockResolvedValue([job('job-2', 'failed'), job('job-3', 'cancelled')])
-    render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
 
     expect(await screen.findByTestId('training-job-status-job-2')).toHaveTextContent('Failed')
     expect(screen.getByTestId('training-job-status-job-3')).toHaveTextContent('Cancelled')
@@ -192,8 +221,11 @@ describe('DatasetTrainingPanel durable training polling', () => {
       .mockResolvedValueOnce([job('job-new', 'queued')]) // after submit
     fetchTrainingJob.mockResolvedValue(job('job-new', 'running'))
 
-    render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     await waitFor(() => expect(fetchTrainingHistory).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Train all eligible models/i })).toBeEnabled()
+    )
 
     await user.click(screen.getByRole('button', { name: /Train all eligible models/i }))
 
@@ -207,16 +239,95 @@ describe('DatasetTrainingPanel durable training polling', () => {
     expect(screen.getByTestId('training-job-status-job-new')).toHaveTextContent('Running')
   })
 
+  test('shows a 409 reason, retains the existing job, and keeps polling without resubmitting', async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const existingJobId = 'bfa8835a-4e16-444e-966d-95a07d48ed73'
+    const reason =
+      `A suitability training job for this unchanged dataset is already in progress (job ${existingJobId}); ` +
+      'wait for it to finish before submitting again.'
+    let readinessCalls = 0
+    fetchTrainingReadiness.mockImplementation(async () =>
+      readiness(++readinessCalls < 3)
+    )
+    fetchTrainingHistory.mockResolvedValue([job(existingJobId, 'queued')])
+    fetchTrainingJob.mockResolvedValue(job(existingJobId, 'running'))
+    submitAllEligibleModels.mockRejectedValue(
+      Object.assign(new Error('Request failed with status code 409'), {
+        isAxiosError: true,
+        response: {
+          status: 409,
+          data: {
+            detail: {
+              capability: 'training',
+              model_type: 'suitability',
+              can_train_now: false,
+              blockers: [],
+              reason,
+            },
+          },
+        },
+      })
+    )
+
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
+    await waitFor(() => expect(fetchTrainingHistory).toHaveBeenCalledTimes(1))
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Train all eligible models/i })).toBeEnabled()
+    )
+    await user.click(screen.getByRole('button', { name: /Train all eligible models/i }))
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason)
+    expect(screen.getByRole('region', { name: 'Training dataset availability' })).toBeInTheDocument()
+    expect(screen.getByTestId(`training-job-status-${existingJobId}`)).toHaveTextContent('Queued')
+    expect(screen.getByRole('button', { name: /Train all eligible models/i })).toBeDisabled()
+
+    await crossPollInterval()
+    expect(fetchTrainingJob).toHaveBeenCalledWith(WORKSPACE_ID, existingJobId)
+    expect(screen.getByTestId(`training-job-status-${existingJobId}`)).toHaveTextContent('Running')
+    expect(submitAllEligibleModels).toHaveBeenCalledTimes(1)
+  })
+
+  test('confirms cleanup scope and refreshes the active history without touching success', async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const queued = job('queued-to-archive', 'queued')
+    const failed = job('failed-to-archive', 'failed')
+    const succeeded = job('successful-job', 'succeeded')
+    fetchTrainingHistory
+      .mockResolvedValueOnce([queued, failed, succeeded])
+      .mockResolvedValueOnce([succeeded])
+    clearTrainingHistory.mockResolvedValue({
+      archived_queued_jobs: 1,
+      archived_failed_jobs: 1,
+      cancelled_outbox_events: 2,
+    })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
+    expect(await screen.findByTestId('training-job-status-queued-to-archive')).toHaveTextContent(
+      'Queued'
+    )
+    await user.click(screen.getByRole('button', { name: 'Clear Training History' }))
+
+    expect(confirm).toHaveBeenCalledWith(
+      expect.stringContaining('Running jobs, succeeded jobs, model artifacts')
+    )
+    expect(clearTrainingHistory).toHaveBeenCalledWith(WORKSPACE_ID)
+    expect(await screen.findByText(/Archived 1 queued and 1 failed training attempt/)).toBeInTheDocument()
+    expect(screen.queryByTestId('training-job-status-queued-to-archive')).toBeNull()
+    expect(screen.queryByTestId('training-job-status-failed-to-archive')).toBeNull()
+    expect(screen.getByTestId('training-job-status-successful-job')).toHaveTextContent('Succeeded')
+  })
+
   test('loads history on mount so jobs survive a reload', async () => {
     // Simulates a fresh page load with an existing backend history.
     fetchTrainingHistory.mockResolvedValue([job('job-old', 'succeeded')])
 
-    const { unmount } = render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    const { unmount } = renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     expect(await screen.findByTestId('training-job-status-job-old')).toHaveTextContent('Succeeded')
     unmount()
 
     // A "reload" renders a new tree and reads history again.
-    render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     expect(await screen.findByTestId('training-job-status-job-old')).toHaveTextContent('Succeeded')
     expect(fetchTrainingHistory).toHaveBeenCalledTimes(2)
   })
@@ -225,7 +336,7 @@ describe('DatasetTrainingPanel durable training polling', () => {
     fetchTrainingHistory.mockResolvedValue([job('job-1', 'queued')])
     fetchTrainingJob.mockResolvedValue(job('job-1', 'running'))
 
-    const { unmount } = render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    const { unmount } = renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     await act(async () => {
       await Promise.resolve()
     })
@@ -247,7 +358,7 @@ describe('DatasetTrainingPanel durable training polling', () => {
     fetchTrainingHistory.mockResolvedValue([job('job-1', 'queued')])
     fetchTrainingJob.mockResolvedValue(job('job-1', 'running'))
 
-    const { rerender } = render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    const { client, rerender } = renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     await act(async () => {
       await Promise.resolve()
     })
@@ -258,11 +369,10 @@ describe('DatasetTrainingPanel durable training polling', () => {
     // Switch workspace: the old workspace's in-flight job must not be polled.
     const callsBeforeSwitch = fetchTrainingJob.mock.calls.length
     fetchTrainingHistory.mockResolvedValue([])
-    rerender(
-      <DatasetTrainingPanel
-        dataset={baseDataset({ workspace_id: 'workspace-2' })}
-      />
-    )
+    rerender(withQueryClient(
+      <DatasetTrainingPanel dataset={baseDataset({ workspace_id: 'workspace-2' })} />,
+      client,
+    ))
     await act(async () => {
       await Promise.resolve()
     })
@@ -278,7 +388,7 @@ describe('DatasetTrainingPanel durable training polling', () => {
     // Reject only while the job is in flight so the outcome is unambiguous.
     fetchTrainingJob.mockRejectedValueOnce(new Error('network'))
 
-    render(<DatasetTrainingPanel dataset={baseDataset()} />)
+    renderPanel(<DatasetTrainingPanel dataset={baseDataset()} />)
     await act(async () => {
       await Promise.resolve()
     })

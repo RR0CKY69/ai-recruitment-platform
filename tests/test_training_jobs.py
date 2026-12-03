@@ -11,7 +11,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -32,6 +32,7 @@ from ml_project.models import (
 from ml_project.training import outbox
 from ml_project.training.repository import (
     TrainingJobNotFound,
+    archive_training_jobs,
     claim_training_job,
     complete_training_job,
     create_training_job_and_outbox,
@@ -206,6 +207,146 @@ def test_training_job_workspace_isolation(session):
     # get_training_job raises for a foreign workspace.
     with pytest.raises(TrainingJobNotFound):
         get_training_job(session, job.id, other_ws.id)
+
+
+def test_archive_training_history_preserves_data_and_never_touches_running_or_succeeded(session):
+    user, workspace = _seed_workspace(session)
+    fingerprint = _fingerprint(session, workspace.id)
+    jobs = {}
+    entries = {}
+    for name in ("queued", "failed", "running", "succeeded"):
+        job, entry = create_training_job_and_outbox(
+            session,
+            workspace_id=workspace.id,
+            requested_by_id=user.id,
+            model_type="suitability",
+            dataset_fingerprint=fingerprint,
+        )
+        jobs[name] = job
+        entries[name] = entry
+        if name == "failed":
+            fail_training_job(
+                session,
+                job,
+                error_details="previous attempt failed",
+                retry_count=4,
+                max_retries=3,
+            )
+        elif name == "running":
+            claim_training_job(session, job.id)
+        elif name == "succeeded":
+            complete_training_job(
+                session,
+                job,
+                metrics={"macro_f1": 0.8},
+                artifact_reference="preserved-artifact",
+            )
+    session.commit()
+
+    before_fingerprint = _fingerprint(session, workspace.id)
+    before_candidates = session.scalar(
+        select(func.count()).select_from(Candidate).where(Candidate.workspace_id == workspace.id)
+    )
+    before_jobs = session.scalar(
+        select(func.count()).select_from(Job).where(Job.workspace_id == workspace.id)
+    )
+    before_labels = dict(
+        session.execute(
+            select(EvaluationLabel.relevance_label, func.count())
+            .join(JobCandidate, EvaluationLabel.job_candidate_id == JobCandidate.id)
+            .where(JobCandidate.workspace_id == workspace.id)
+            .group_by(EvaluationLabel.relevance_label)
+        ).all()
+    )
+
+    result = archive_training_jobs(session, workspace.id)
+    session.commit()
+
+    assert result == {
+        "archived_queued_jobs": 1,
+        "archived_failed_jobs": 1,
+        "cancelled_outbox_events": 2,
+    }
+    session.refresh(jobs["queued"])
+    session.refresh(jobs["failed"])
+    session.refresh(jobs["running"])
+    session.refresh(jobs["succeeded"])
+    assert (jobs["queued"].status, jobs["queued"].archived_from_status) == (
+        "cancelled",
+        "queued",
+    )
+    assert (jobs["failed"].status, jobs["failed"].archived_from_status) == (
+        "failed",
+        "failed",
+    )
+    assert jobs["queued"].archived_at is not None
+    assert jobs["failed"].archived_at is not None
+    assert jobs["running"].status == "running"
+    assert jobs["running"].archived_at is None
+    assert jobs["succeeded"].status == "succeeded"
+    assert jobs["succeeded"].artifact_reference == "preserved-artifact"
+    assert jobs["succeeded"].metrics == {"macro_f1": 0.8}
+    assert jobs["succeeded"].archived_at is None
+    assert entries["queued"].status == "cancelled"
+    assert entries["failed"].status == "cancelled"
+    assert entries["running"].status == "pending"
+    assert entries["succeeded"].status == "pending"
+    assert {job.id for job in list_training_jobs(session, workspace.id)} == {
+        jobs["running"].id,
+        jobs["succeeded"].id,
+    }
+    assert {job.id for job in list_training_jobs(
+        session, workspace.id, include_archived=True
+    )} == {job.id for job in jobs.values()}
+    assert _fingerprint(session, workspace.id) == before_fingerprint
+    assert session.scalar(
+        select(func.count()).select_from(Candidate).where(Candidate.workspace_id == workspace.id)
+    ) == before_candidates
+    assert session.scalar(
+        select(func.count()).select_from(Job).where(Job.workspace_id == workspace.id)
+    ) == before_jobs
+    assert dict(
+        session.execute(
+            select(EvaluationLabel.relevance_label, func.count())
+            .join(JobCandidate, EvaluationLabel.job_candidate_id == JobCandidate.id)
+            .where(JobCandidate.workspace_id == workspace.id)
+            .group_by(EvaluationLabel.relevance_label)
+        ).all()
+    ) == before_labels
+
+    assert archive_training_jobs(session, workspace.id) == {
+        "archived_queued_jobs": 0,
+        "archived_failed_jobs": 0,
+        "cancelled_outbox_events": 0,
+    }
+
+
+def test_stale_queue_message_cannot_claim_archived_job(session):
+    user, workspace = _seed_workspace(session)
+    job, _ = create_training_job_and_outbox(
+        session,
+        workspace_id=workspace.id,
+        requested_by_id=user.id,
+        model_type="suitability",
+        dataset_fingerprint=_fingerprint(session, workspace.id),
+    )
+    session.commit()
+    archive_training_jobs(session, workspace.id)
+    session.commit()
+
+    message = _FakeMessage(
+        "stale-queue-message",
+        {"job_id": str(job.id), "workspace_id": str(workspace.id)},
+    )
+    process_message(
+        message,
+        sessionmaker(bind=session.get_bind(), expire_on_commit=False),
+    )
+
+    assert message.acknowledged
+    session.refresh(job)
+    assert job.status == "cancelled"
+    assert job.archived_from_status == "queued"
 
 
 def test_atomic_claim_moves_queued_to_running(session):

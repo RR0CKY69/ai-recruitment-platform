@@ -7,7 +7,7 @@ enforced on the backend.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from ml_project.models import (
     Candidate,
@@ -16,11 +16,14 @@ from ml_project.models import (
     Job,
     JobCandidate,
     JobRequirement,
+    TrainingJob,
+    TrainingOutbox,
     User,
     Workspace,
     WorkspaceMember,
 )
 from ml_project.security import hash_password
+from ml_project.training.outbox import LocalOutboxPublisher
 
 TEST_PASSWORD = "workspace-training-test-password"
 DURABLE_ENV = "ML_DURABLE_TRAINING_ENABLED"
@@ -286,6 +289,217 @@ def test_training_history_list(postgres_client, monkeypatch):
     body = response.json()
     assert len(body["jobs"]) >= 1
     assert all(job["workspace_id"] == str(workspace.id) for job in body["jobs"])
+
+
+def test_clear_training_history_archives_only_failed_and_queued_attempts(postgres_client):
+    client, factory = postgres_client
+    user = _add_user(factory, "archive-training@example.test")
+    workspace = _seed_workspace(factory, user, "archive-training-ws")
+    token = _token(client, user.email)
+    created = {}
+
+    with factory.begin() as session:
+        for state in ("queued", "failed", "running", "succeeded"):
+            job = TrainingJob(
+                workspace_id=workspace.id,
+                requested_by_id=user.id,
+                model_type="suitability",
+                dataset_fingerprint=f"fingerprint-{state}",
+                training_config={"model_type": "suitability"},
+                status=state,
+                metrics={"macro_f1": 0.8} if state == "succeeded" else {},
+                artifact_reference="successful-artifact" if state == "succeeded" else None,
+                retry_count=1 if state == "failed" else 0,
+            )
+            session.add(job)
+            session.flush()
+            created[state] = job.id
+            session.add(
+                TrainingOutbox(
+                    aggregate_type="training_job",
+                    aggregate_id=job.id,
+                    event_type="job_submitted",
+                    topic="training-jobs",
+                    payload={"job_id": str(job.id)},
+                    idempotency_key=f"archive-test:{job.id}",
+                    status="pending",
+                )
+            )
+
+    with factory() as session:
+        before_candidates = session.scalar(
+            select(func.count())
+            .select_from(Candidate)
+            .where(Candidate.workspace_id == workspace.id)
+        )
+        before_labels = session.scalar(
+            select(func.count())
+            .select_from(EvaluationLabel)
+            .join(JobCandidate, EvaluationLabel.job_candidate_id == JobCandidate.id)
+            .where(JobCandidate.workspace_id == workspace.id)
+        )
+
+    response = client.post(
+        "/training/jobs/clear-history",
+        json={"workspace_id": str(workspace.id), "confirmed": True},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "archived_queued_jobs": 1,
+        "archived_failed_jobs": 1,
+        "cancelled_outbox_events": 2,
+    }
+
+    history = client.get(
+        "/training/jobs",
+        params={"workspace_id": str(workspace.id)},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert {job["id"] for job in history.json()["jobs"]} == {
+        str(created["running"]),
+        str(created["succeeded"]),
+    }
+    archived = client.get(
+        "/training/jobs",
+        params={"workspace_id": str(workspace.id), "include_archived": True},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    archived_by_id = {job["id"]: job for job in archived.json()["jobs"]}
+    assert archived_by_id[str(created["queued"])]["status"] == "cancelled"
+    assert archived_by_id[str(created["queued"])]["archived_from_status"] == "queued"
+    assert archived_by_id[str(created["failed"])]["status"] == "failed"
+    assert archived_by_id[str(created["failed"])]["archived_from_status"] == "failed"
+    assert archived_by_id[str(created["running"])]["archived_at"] is None
+    assert archived_by_id[str(created["succeeded"])]["artifact_reference"] == "successful-artifact"
+
+    with factory() as session:
+        outbox_statuses = {
+            str(entry.aggregate_id): entry.status
+            for entry in session.scalars(
+                select(TrainingOutbox).where(
+                    TrainingOutbox.aggregate_id.in_(list(created.values()))
+                )
+            )
+        }
+    assert outbox_statuses[str(created["queued"])] == "cancelled"
+    assert outbox_statuses[str(created["failed"])] == "cancelled"
+    assert outbox_statuses[str(created["running"])] == "pending"
+    assert outbox_statuses[str(created["succeeded"])] == "pending"
+    with factory() as session:
+        assert session.scalar(
+            select(func.count())
+            .select_from(Candidate)
+            .where(Candidate.workspace_id == workspace.id)
+        ) == before_candidates
+        assert session.scalar(
+            select(func.count())
+            .select_from(EvaluationLabel)
+            .join(JobCandidate, EvaluationLabel.job_candidate_id == JobCandidate.id)
+            .where(JobCandidate.workspace_id == workspace.id)
+        ) == before_labels
+
+    repeated = client.post(
+        "/training/jobs/clear-history",
+        json={"workspace_id": str(workspace.id), "confirmed": True},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json() == {
+        "archived_queued_jobs": 0,
+        "archived_failed_jobs": 0,
+        "cancelled_outbox_events": 0,
+    }
+
+
+def test_readiness_recovers_after_archive_and_allows_a_fresh_local_submission(
+    postgres_client, monkeypatch
+):
+    monkeypatch.setenv(DURABLE_ENV, "true")
+    client, factory = postgres_client
+    user = _add_user(factory, "readiness-archive@example.test")
+    workspace = _seed_workspace(factory, user, "readiness-archive-ws")
+    token = _token(client, user.email)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    before = client.get(
+        "/training/readiness",
+        params={"workspace_id": str(workspace.id)},
+        headers=headers,
+    )
+    assert before.status_code == 200, before.text
+    suitability = next(
+        item for item in before.json()["models"] if item["model_type"] == "suitability"
+    )
+    assert suitability["can_train_now"] is True
+    fingerprint = suitability["dataset_fingerprint"]
+
+    with factory.begin() as session:
+        queued = TrainingJob(
+            workspace_id=workspace.id,
+            requested_by_id=user.id,
+            model_type="suitability",
+            dataset_fingerprint=fingerprint,
+            training_config={"model_type": "suitability"},
+            status="queued",
+        )
+        session.add(queued)
+        session.flush()
+        queued_id = queued.id
+        session.add(
+            TrainingOutbox(
+                aggregate_type="training_job",
+                aggregate_id=queued.id,
+                event_type="job_submitted",
+                topic="training-jobs",
+                payload={"job_id": str(queued.id), "workspace_id": str(workspace.id)},
+                idempotency_key=f"readiness-archive:{queued.id}",
+                status="pending",
+            )
+        )
+
+    blocked = client.get(
+        "/training/readiness",
+        params={"workspace_id": str(workspace.id)},
+        headers=headers,
+    )
+    blocked_suitability = next(
+        item for item in blocked.json()["models"] if item["model_type"] == "suitability"
+    )
+    assert blocked_suitability["can_train_now"] is False
+    assert str(queued_id) in blocked_suitability["reason"]
+
+    cleared = client.post(
+        "/training/jobs/clear-history",
+        json={"workspace_id": str(workspace.id), "confirmed": True},
+        headers=headers,
+    )
+    assert cleared.status_code == 200, cleared.text
+    after = client.get(
+        "/training/readiness",
+        params={"workspace_id": str(workspace.id)},
+        headers=headers,
+    )
+    after_suitability = next(
+        item for item in after.json()["models"] if item["model_type"] == "suitability"
+    )
+    assert after_suitability["can_train_now"] is True
+    assert after_suitability["dataset_fingerprint"] == fingerprint
+
+    from ml_project.api.routers import training as training_router
+
+    monkeypatch.setattr(
+        training_router.outbox,
+        "get_outbox_publisher",
+        lambda: LocalOutboxPublisher(),
+    )
+    submitted = client.post(
+        "/training/jobs",
+        json={"workspace_id": str(workspace.id), "model_type": "suitability"},
+        headers=headers,
+    )
+    assert submitted.status_code == 202, submitted.text
+    assert submitted.json()["job_id"] != str(queued_id)
 
 
 def test_unknown_model_type_rejected(postgres_client, monkeypatch):

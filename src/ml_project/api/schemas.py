@@ -986,6 +986,21 @@ class TrainingJobSubmitAllRequest(BaseModel):
     workspace_id: UUID
 
 
+class TrainingHistoryArchiveRequest(BaseModel):
+    """Explicit confirmation to archive retryable training attempts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    workspace_id: UUID
+    confirmed: Literal[True]
+
+
+class TrainingHistoryArchiveResponse(BaseModel):
+    archived_queued_jobs: int
+    archived_failed_jobs: int
+    cancelled_outbox_events: int
+
+
 class TrainingJobResponse(BaseModel):
     """Durable training job record, workspace-scoped."""
 
@@ -1002,6 +1017,8 @@ class TrainingJobResponse(BaseModel):
     artifact_reference: str | None = None
     retry_count: int = 0
     error_details: str | None = None
+    archived_at: datetime | None = None
+    archived_from_status: str | None = None
 
 
 class TrainingJobSubmitResponse(BaseModel):

@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Brain, Clock, Layers, ListOrdered, Scale } from 'lucide-react'
 import {
   fetchCapabilities,
@@ -12,6 +12,7 @@ import {
 } from './aiApi'
 import {
   submitModelTraining,
+  fetchTrainingReadiness as fetchDurableTrainingReadiness,
   type SubmitTrainingResponse,
 } from '../ml-models/api'
 import SuitabilityPanel from './SuitabilityPanel'
@@ -19,20 +20,9 @@ import RankingPanel from './RankingPanel'
 import SegmentationPanel from './SegmentationPanel'
 import DatasetTrainingPanel from './DatasetTrainingPanel'
 import { EmptyState, ErrorState, LoadingState } from '../../components/shared/Primitives'
+import { getApiErrorMessage } from '../../lib/apiErrors'
 
 type OutputId = 'suitability' | 'ranking' | 'segmentation'
-
-function detailMessage(error: unknown, fallback: string) {
-  if (axios.isAxiosError(error)) {
-    const detail: unknown = error.response?.data?.detail
-    if (typeof detail === 'string') return detail
-    if (detail && typeof detail === 'object' && 'reason' in detail) {
-      const reason = (detail as { reason?: unknown }).reason
-      if (typeof reason === 'string') return reason
-    }
-  }
-  return fallback
-}
 
 function formatDateTime(value: string) {
   return new Date(value).toLocaleString(undefined, {
@@ -78,6 +68,9 @@ export default function AIMatchingCenter({
   const [trainingJobs, setTrainingJobs] = useState<Record<string, { jobId: string; status: string }>>(
     {}
   )
+  const [trainingErrors, setTrainingErrors] = useState<Record<string, string>>({})
+  const [historyRefreshToken, setHistoryRefreshToken] = useState(0)
+  const queryClient = useQueryClient()
 
   useEffect(() => {
     setActiveOutputId(null)
@@ -88,19 +81,27 @@ export default function AIMatchingCenter({
     if (!wsId) return
     try {
       const result: SubmitTrainingResponse = await submitModelTraining(wsId, modelType as any)
+      setTrainingErrors((prev) => {
+        const next = { ...prev }
+        delete next[modelType]
+        return next
+      })
       setTrainingJobs((prev) => ({
         ...prev,
         [modelType]: { jobId: result.job_id, status: result.status },
       }))
+      setHistoryRefreshToken((value) => value + 1)
+      void queryClient.invalidateQueries({ queryKey: ['training-readiness', wsId] })
       return result
-    } catch (error: any) {
-      setTrainingJobs((prev) => ({
+    } catch (error: unknown) {
+      setTrainingErrors((prev) => ({
         ...prev,
-        [modelType]: {
-          jobId: '',
-          status: error?.response?.data?.detail || error?.message || 'failed',
-        },
+        [modelType]: getApiErrorMessage(error, 'Training could not be started.'),
       }))
+      if (axios.isAxiosError(error) && error.response?.status === 409) {
+        setHistoryRefreshToken((value) => value + 1)
+        void queryClient.invalidateQueries({ queryKey: ['training-readiness', wsId] })
+      }
     }
   }
 
@@ -112,6 +113,11 @@ export default function AIMatchingCenter({
   const timeToHireQuery = useQuery({
     queryKey: ['ai-time-to-hire-analytics', wsId],
     queryFn: () => fetchTimeToHireAnalytics(wsId),
+    enabled: !!wsId,
+  })
+  const trainingReadinessQuery = useQuery({
+    queryKey: ['training-readiness', wsId],
+    queryFn: () => fetchDurableTrainingReadiness(wsId),
     enabled: !!wsId,
   })
 
@@ -169,11 +175,12 @@ export default function AIMatchingCenter({
       {catalogQuery.isError && (
         <ErrorState
           title="Could not load ML capability status"
-          description={detailMessage(catalogQuery.error, 'The capability service did not respond.')}
+          description={getApiErrorMessage(catalogQuery.error, 'The capability service did not respond.')}
         />
       )}
-
-      {dataset && <DatasetTrainingPanel dataset={dataset} />}
+      {dataset && (
+        <DatasetTrainingPanel dataset={dataset} historyRefreshToken={historyRefreshToken} />
+      )}
 
       {capabilities.length > 0 && (
         <div className="matching-capabilities-grid" aria-label="Individual ML model cards">
@@ -268,7 +275,11 @@ export default function AIMatchingCenter({
                     <button
                       type="button"
                       className="button-secondary matching-card-button"
-                      disabled={!readiness.can_train_now}
+                      disabled={
+                        !trainingReadinessQuery.data?.models.find(
+                          (item) => item.model_type === model.id
+                        )?.can_train_now
+                      }
                       title={readiness.training_unavailable_reason ?? readiness.reason}
                       aria-label={`Train ${model.name}`}
                       onClick={() => submitTraining(model.id).then((result) => {
@@ -279,6 +290,11 @@ export default function AIMatchingCenter({
                         ? 'Running…'
                         : 'Train'}
                     </button>
+                  )}
+                  {trainingErrors[model.id] && (
+                    <p role="alert" className="matching-training-error">
+                      {trainingErrors[model.id]}
+                    </p>
                   )}
                 </div>
               </article>
@@ -338,7 +354,7 @@ export default function AIMatchingCenter({
             ) : activeMutation?.isError ? (
               <ErrorState
                 title="Model run failed"
-                description={detailMessage(activeMutation.error, 'The model run could not be completed.')}
+                description={getApiErrorMessage(activeMutation.error, 'The model run could not be completed.')}
               />
             ) : activeOutputId === 'suitability' && suitability.data ? (
               <SuitabilityPanel data={suitability.data} jobTitle={job?.title ?? null} />

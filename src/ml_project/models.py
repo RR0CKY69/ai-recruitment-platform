@@ -529,6 +529,8 @@ class TrainingJob(TimestampMixin, Base):
     artifact_reference: Mapped[str | None] = mapped_column(String(500), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_details: Mapped[str | None] = mapped_column(Text, nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archived_from_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     workspace: Mapped[Workspace] = relationship()
     requested_by: Mapped[User] = relationship()
@@ -546,7 +548,7 @@ class TrainingOutbox(TimestampMixin, Base):
     __tablename__ = "training_outbox"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('pending', 'published', 'failed')",
+            "status IN ('pending', 'published', 'failed', 'cancelled')",
             name="ck_training_outbox_status_valid",
         ),
         Index("ix_training_outbox_status_created", "status", "created_at"),
