@@ -20,7 +20,7 @@ from typing import Any
 import joblib
 import pandas as pd
 from sqlalchemy import select
-from sqlalchemy.exc import NoSuchTableError
+from sqlalchemy.exc import NoSuchTableError, ProgrammingError
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities.status import CapabilityUnavailable
@@ -322,6 +322,18 @@ def _load_model_from_shared_registry(
             # database yet (migration d6e7f8a9b0c1 is pending). Do not 500
             # inference: fall through to the local / Tigris pinned model so
             # suitability keeps working while the rollout completes.
+            return None
+        except ProgrammingError as error:
+            # PostgreSQL reports a missing relation as ProgrammingError
+            # (wrapping psycopg.errors.UndefinedTable), rather than
+            # NoSuchTableError. Clear the failed transaction before using the
+            # pinned fallback; this path is read-only and does not discard
+            # application writes.
+            original_error = getattr(error, "orig", None)
+            sqlstate = getattr(original_error, "sqlstate", None)
+            if sqlstate != "42P01":
+                raise
+            session.rollback()
             return None
         if record is not None:
             break

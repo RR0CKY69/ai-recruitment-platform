@@ -1,6 +1,7 @@
 """FastAPI application entry point for the recruitment platform API."""
 
 import logging
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -48,6 +49,24 @@ app.include_router(shortlists_router)
 app.include_router(model_experiments_router)
 app.include_router(training_router)
 app.include_router(workspaces_router)
+
+
+@app.middleware("http")
+async def request_correlation_middleware(request: Request, call_next):
+    """Attach a safe correlation ID to each request and response."""
+    supplied_request_id = request.headers.get("X-Request-ID")
+    try:
+        request_id = (
+            str(uuid.UUID(supplied_request_id))
+            if supplied_request_id
+            else str(uuid.uuid4())
+        )
+    except (ValueError, AttributeError):
+        request_id = str(uuid.uuid4())
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    return response
 
 
 _SAFE_VALIDATION_MESSAGES = {
@@ -108,10 +127,13 @@ async def database_error_handler(
     )
 
     logger.error(
-        "Database operation failed: method=%s path=%s error_type=%s "
-        "original_error_type=%s sqlstate=%s",
+        "Database operation failed: request_id=%s method=%s path=%s workspace_id=%s "
+        "error_type=%s original_error_type=%s sqlstate=%s",
+        getattr(request.state, "request_id", None),
         request.method,
         request.url.path,
+        getattr(request.state, "workspace_id", None)
+        or request.query_params.get("workspace_id"),
         type(error).__name__,
         type(original_error).__name__ if original_error else None,
         sqlstate,

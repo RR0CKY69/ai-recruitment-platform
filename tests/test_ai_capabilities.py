@@ -654,3 +654,46 @@ def test_suitability_falls_back_when_shared_registry_table_missing(
     )
     assert len(result["predictions"]) == 3
     assert calls["n"] == 1  # the shared-registry query was the one that failed
+
+
+def test_suitability_falls_back_when_postgres_reports_missing_registry_table(
+    db, seeded, tmp_path, monkeypatch
+):
+    """A PostgreSQL UndefinedTable must clear the failed transaction and fall back."""
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import ProgrammingError
+
+    registry = _registry_with_snapshot(db, tmp_path / "registry")
+    job = seeded["jobs"][0]
+    candidates = [
+        assoc.candidate
+        for assoc in db.scalars(
+            select(JobCandidate).where(JobCandidate.job_id == job.id)
+        ).all()
+    ]
+    original_scalar = db.scalar
+    calls = {"n": 0}
+
+    def flaky_scalar(statement, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ProgrammingError(
+                "relation does not exist",
+                {},
+                SimpleNamespace(sqlstate="42P01"),
+            )
+        return original_scalar(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "scalar", flaky_scalar)
+
+    result = suitability.predict_job_suitability(
+        db, job, candidates, registry_root=registry.root
+    )
+
+    assert result["state"] == "experimental"
+    assert result["model_version_id"] == (
+        f"{suitability.MODEL_NAME}__{suitability.MODEL_VERSION}"
+    )
+    assert len(result["predictions"]) == 3
+    assert calls["n"] == 1

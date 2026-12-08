@@ -13,7 +13,7 @@ import uuid
 from typing import Annotated, Any
 
 import pandas as pd
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -96,10 +96,12 @@ def get_capabilities(
 @router.post("/suitability", response_model=SuitabilityResponse)
 def predict_suitability(
     payload: SuitabilityPredictRequest,
+    request: Request,
     session: Annotated[Session, Depends(get_api_session)],
     user: Annotated[User, Depends(get_current_user)],
 ) -> SuitabilityResponse:
     """Experimental suitability predictions for one job's assigned candidates."""
+    request.state.workspace_id = str(payload.workspace_id)
     require_workspace_membership(session, user, payload.workspace_id)
     job = _workspace_job(session, payload.workspace_id, payload.job_id)
     candidates = _assigned_candidates(session, payload.workspace_id, job.id)
@@ -117,10 +119,12 @@ def predict_suitability(
 @router.post("/ranking", response_model=RankingResponse)
 def rank_job_candidates(
     payload: SuitabilityPredictRequest,
+    request: Request,
     session: Annotated[Session, Depends(get_api_session)],
     user: Annotated[User, Depends(get_current_user)],
 ) -> RankingResponse:
     """Heuristic ordering of experimental scores; not a trained ranker."""
+    request.state.workspace_id = str(payload.workspace_id)
     require_workspace_membership(session, user, payload.workspace_id)
     job = _workspace_job(session, payload.workspace_id, payload.job_id)
     candidates = _assigned_candidates(session, payload.workspace_id, job.id)
