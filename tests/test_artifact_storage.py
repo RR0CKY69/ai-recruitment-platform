@@ -197,6 +197,16 @@ def test_local_missing_objects_reported(tmp_path: Path):
         storage.download_metadata("nope")
 
 
+def test_local_object_exists_is_public_and_key_based(tmp_path: Path):
+    """M3: LocalArtifactStorage exposes a public key-based object_exists()."""
+    storage = LocalArtifactStorage(root=tmp_path / "registry")
+    key = str(storage.root / "some" / "object.key")
+    assert storage.object_exists(key) is False
+    Path(key).parent.mkdir(parents=True, exist_ok=True)
+    Path(key).write_bytes(b"data")
+    assert storage.object_exists(key) is True
+
+
 # ---------------------------------------------------------------------------
 # Tigris provider (mocked S3 client)
 # ---------------------------------------------------------------------------

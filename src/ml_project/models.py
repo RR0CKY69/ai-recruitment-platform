@@ -493,6 +493,10 @@ class TrainingJob(TimestampMixin, Base):
             "status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')",
             name="ck_training_jobs_status_valid",
         ),
+        CheckConstraint(
+            "queue_recovery_status IN ('waiting', 'recovering', 'healthy', 'exhausted')",
+            name="ck_training_jobs_queue_recovery_status_valid",
+        ),
         ForeignKeyConstraint(
             ["workspace_id"],
             ["workspaces.id"],
@@ -510,6 +514,12 @@ class TrainingJob(TimestampMixin, Base):
         Index("ix_training_jobs_workspace_status", "workspace_id", "status"),
         Index("ix_training_jobs_model_type", "model_type"),
         Index("ix_training_jobs_created_at", "created_at"),
+        Index(
+            "ix_training_jobs_queue_recovery",
+            "status",
+            "queue_recovery_status",
+            "last_queue_recovery_at",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
@@ -525,15 +535,54 @@ class TrainingJob(TimestampMixin, Base):
         DateTime(timezone=True), nullable=True
     )
     lease_duration_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    active_attempt_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    active_model_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
     metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     artifact_reference: Mapped[str | None] = mapped_column(String(500), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error_details: Mapped[str | None] = mapped_column(Text, nullable=True)
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     archived_from_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    queue_recovery_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    queue_recovery_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="waiting"
+    )
+    queue_recovery_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_queue_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_queue_recovery_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     workspace: Mapped[Workspace] = relationship()
     requested_by: Mapped[User] = relationship()
+
+
+class TrainingAttempt(TimestampMixin, Base):
+    """One fenced worker attempt for a durable training job."""
+
+    __tablename__ = "training_attempts"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'failed', 'lease_expired')",
+            name="ck_training_attempts_status_valid",
+        ),
+        UniqueConstraint("job_id", "attempt_number", name="uq_training_attempts_number"),
+        Index("ix_training_attempts_job_started", "job_id", "started_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("training_jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    model_version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="running")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class TrainingOutbox(TimestampMixin, Base):
@@ -552,6 +601,7 @@ class TrainingOutbox(TimestampMixin, Base):
             name="ck_training_outbox_status_valid",
         ),
         Index("ix_training_outbox_status_created", "status", "created_at"),
+        Index("ix_training_outbox_status_next_attempt", "status", "next_attempt_at"),
         Index("ix_training_outbox_aggregate", "aggregate_type", "aggregate_id"),
         Index(
             "uq_training_outbox_idempotency_key",
@@ -571,4 +621,112 @@ class TrainingOutbox(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    publication_lease_token: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    publication_lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    delivery_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_delivered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    acknowledged_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class RegisteredModel(TimestampMixin, Base):
+    """Shared model metadata; artifact bytes remain in immutable object storage."""
+
+    __tablename__ = "registered_models"
+    __table_args__ = (
+        CheckConstraint(
+            "registration_status IN ('pending', 'registered', 'failed')",
+            name="ck_registered_models_registration_status_valid",
+        ),
+        CheckConstraint(
+            "lifecycle_status IN ('experimental', 'candidate', 'approved', 'rejected')",
+            name="ck_registered_models_lifecycle_status_valid",
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "model_name",
+            "version",
+            name="uq_registered_models_workspace_name_version",
+        ),
+        Index(
+            "uq_registered_models_active_inference",
+            "workspace_id",
+            "model_name",
+            unique=True,
+            postgresql_where=text("is_active_inference = true"),
+            sqlite_where=text("is_active_inference = 1"),
+        ),
+        Index(
+            "ix_registered_models_workspace_model_status",
+            "workspace_id",
+            "model_name",
+            "registration_status",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False
+    )
+    training_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("training_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    version: Mapped[str] = mapped_column(String(100), nullable=False)
+    algorithm: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    registration_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="pending"
+    )
+    lifecycle_status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="experimental"
+    )
+    is_active_inference: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    artifact_key: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    artifact_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    registered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
+
+
+class TrainingWorkerStatus(TimestampMixin, Base):
+    """Latest non-secret operational state for each worker process."""
+
+    __tablename__ = "training_worker_status"
+
+    worker_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    deployment_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    region: Mapped[str] = mapped_column(String(100), nullable=False)
+    topic: Mapped[str] = mapped_column(String(200), nullable=False)
+    consumer_group: Mapped[str] = mapped_column(String(200), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    last_heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_poll_success_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_message_received_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_claim_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_job_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    poll_error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error_type: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

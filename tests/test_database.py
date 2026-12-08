@@ -54,6 +54,10 @@ EXPECTED_TABLES = {
     "refresh_sessions",
     "training_jobs",
     "training_outbox",
+    # Added by migration d6e7f8a9b0c1 (durable recovery + shared registry).
+    "training_attempts",
+    "registered_models",
+    "training_worker_status",
 }
 IMMUTABLE_EVENT_TABLES = {
     "job_lifecycle_events",

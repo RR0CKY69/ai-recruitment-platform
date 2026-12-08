@@ -115,6 +115,10 @@ class QueuedMessage:
         if self._consumer is not None:
             self._consumer.acknowledge(self.message_id)
 
+    def extend_lease(self, *, seconds: float) -> None:
+        if self._consumer is not None:
+            self._consumer.extend_lease(self.message_id, seconds=seconds)
+
 
 class OutboxPublisher(ABC):
     """Publish one outbox payload to the training topic."""
@@ -140,6 +144,14 @@ class QueueConsumer(ABC):
     @abstractmethod
     def acknowledge(self, message_id: str) -> None:
         """Acknowledge one message after its result is durably recorded."""
+
+    def extend_lease(self, message_id: str, *, seconds: float) -> None:
+        """Extend the visibility lease for an in-flight message when supported."""
+        return None
+
+    def initialize(self) -> None:
+        """Initialize transport credentials before the worker reports ready."""
+        return None
 
 
 class LocalOutboxPublisher(OutboxPublisher):
@@ -262,6 +274,9 @@ class VercelQueueConsumer(QueueConsumer):
             self._client = QueueClient(**queue_client_kwargs(consumer=True))
         return self._client
 
+    def initialize(self) -> None:
+        self._get_client()
+
     def poll(self, *, limit: int = 1) -> list[QueuedMessage]:
         client = self._get_client()
         messages: list[QueuedMessage] = []
@@ -331,7 +346,8 @@ def describe_queue_configuration() -> dict[str, Any]:
         "topic": get_training_topic(),
         "consumer_group": get_consumer_group(),
         "region": get_queue_region(),
-        "deployment_partition": os.getenv("VERCEL_DEPLOYMENT_ID") or "all",
+        "consumer_deployment_partition": "all",
+        "producer_deployment_partition": os.getenv("VERCEL_DEPLOYMENT_ID") or "all",
         "uses_vercel_queues": get_environment() == "production" or bool(os.getenv("VERCEL")),
         "sdk_installed": _sdk_installed(),
     }
@@ -342,7 +358,7 @@ def _sdk_installed() -> bool:
         import vercel.queue.sync  # noqa: F401  (import probe only)
 
         return True
-    except BaseException:  # noqa: BLE001 - diagnostics only
+    except Exception:  # noqa: BLE001 - diagnostics only
         return False
 
 
@@ -376,15 +392,13 @@ def publish_outbox_entry(
             payload=dict(entry.payload or {}),
             idempotency_key=entry.idempotency_key,
         )
-    except BaseException as exc:  # noqa: BLE001 - durable outbox retries later
+    except Exception as exc:  # durable outbox retries later
         log.warning(
-            "training.outbox.publish_failed outbox_id=%s job_id=%s reason=%s error_type=%s error=%s",
+            "training.outbox.publish_failed outbox_id=%s job_id=%s reason=%s error_type=%s",
             entry.id,
             entry.aggregate_id,
             reason,
             type(exc).__name__,
-            exc,
-            exc_info=True,
         )
         return False, None
     log.info(

@@ -7,15 +7,18 @@ job mutation and its outbox record can commit atomically.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ml_project.models import (
     TrainingJob,
+    TrainingAttempt,
     TrainingOutbox,
     User,
     Workspace,
@@ -45,6 +48,8 @@ TRAINING_MODEL_TYPES = frozenset(
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_LEASE_DURATION_SECONDS = 300  # 5 minutes
 LEASE_HEARTBEAT_INTERVAL_SECONDS = 60  # refresh heartbeat every 60s while running
+MAX_QUEUE_RECOVERY_ATTEMPTS = 5
+MAX_OUTBOX_PUBLISH_ATTEMPTS = 8
 
 
 class TrainingJobNotFound(LookupError):
@@ -53,6 +58,43 @@ class TrainingJobNotFound(LookupError):
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _bounded_backoff(
+    identity: str,
+    attempt: int,
+    *,
+    base_seconds: int = 5,
+    maximum_seconds: int = 900,
+) -> int:
+    """Return bounded exponential backoff with deterministic per-attempt jitter."""
+    backoff = min(base_seconds * (2 ** max(0, attempt - 1)), maximum_seconds)
+    jitter_limit = min(maximum_seconds - backoff, max(1, backoff // 5))
+    digest = hashlib.sha256(f"{identity}:{attempt}".encode("utf-8")).digest()
+    jitter = int.from_bytes(digest[:2], "big") % (jitter_limit + 1)
+    return backoff + jitter
+
+
+#: Exception/error-class names (lower-cased) that indicate a configuration
+#: problem rather than a transient outage. Retrying these cannot succeed without
+#: an operator changing the deployment configuration.
+_PERMANENT_PUBLISH_ERROR_MARKERS = (
+    "deploymentresolution",
+    "credential",
+    "unauthorized",
+    "forbidden",
+    "invalid token",
+    "no credentials",
+    "unknowntopic",
+    "topic not found",
+    "configuration",
+)
+
+
+def _is_permanent_publish_error(error_type: str | None, message: str | None) -> bool:
+    """Classify an outbox publication failure as permanent configuration error."""
+    haystack = f"{error_type or ''} {message or ''}".lower()
+    return any(marker in haystack for marker in _PERMANENT_PUBLISH_ERROR_MARKERS)
 
 
 def _validate_status(status: str, allowed: frozenset[str], field: str) -> str:
@@ -105,6 +147,8 @@ def create_training_job_and_outbox(
         status="pending",
     )
     session.add(entry)
+    session.flush()
+    entry.payload = {**entry.payload, "outbox_id": str(entry.id)}
     session.flush()
     return job, entry
 
@@ -222,6 +266,7 @@ def claim_training_job(
     session: Session,
     job_id: UUID,
     *,
+    workspace_id: UUID | None = None,
     lease_duration_seconds: int = DEFAULT_LEASE_DURATION_SECONDS,
 ) -> TrainingJob | None:
     """Atomically claim one job by moving it ``queued`` -> ``running``.
@@ -240,19 +285,50 @@ def claim_training_job(
     # gated by the WHERE clause evaluated at execution time, so concurrent
     # workers see at most one row updated (PostgreSQL row locks serialize the
     # competing UPDATEs).
+    attempt_id = uuid4()
+    statement = update(TrainingJob).where(
+        TrainingJob.id == job_id,
+        TrainingJob.status == "queued",
+        TrainingJob.archived_at.is_(None),
+    )
+    if workspace_id is not None:
+        statement = statement.where(TrainingJob.workspace_id == workspace_id)
     result = session.execute(
-        update(TrainingJob)
-        .where(TrainingJob.id == job_id, TrainingJob.status == "queued")
+        statement
         .values(
             status="running",
             started_at=now,
             heartbeat_at=heartbeat_at,
             lease_duration_seconds=lease_duration_seconds,
+            active_attempt_id=attempt_id,
             updated_at=now,
+            queue_recovery_status="healthy",
+            queue_recovery_reason=None,
         )
         .returning(TrainingJob)
     )
     claimed = result.scalar_one_or_none()
+    if claimed is not None:
+        from ml_project.registered_model_registry import reserve_model_version
+
+        model_version = reserve_model_version(session, claimed)
+        claimed.active_model_version = model_version.version
+        previous_attempt = session.scalar(
+            select(func.max(TrainingAttempt.attempt_number)).where(
+                TrainingAttempt.job_id == job_id
+            )
+        )
+        session.add(
+            TrainingAttempt(
+                id=attempt_id,
+                job_id=job_id,
+                attempt_number=int(previous_attempt or 0) + 1,
+                model_version=model_version.version,
+                status="running",
+                started_at=now,
+                heartbeat_at=now,
+            )
+        )
     session.flush()
     return claimed
 
@@ -263,17 +339,49 @@ def complete_training_job(
     *,
     metrics: dict[str, Any] | None = None,
     artifact_reference: str | None = None,
-) -> None:
+    attempt_id: UUID | None = None,
+) -> bool:
     """Durably record a successful training result."""
-    job.status = "succeeded"
-    job.completed_at = _utc_now()
-    job.updated_at = job.completed_at
-    job.metrics = dict(metrics or {})
-    job.error_details = None
-    if artifact_reference is not None:
-        job.artifact_reference = artifact_reference
-    session.add(job)
+    token = attempt_id or job.active_attempt_id
+    now = _utc_now()
+    statement = update(TrainingJob).where(
+        TrainingJob.id == job.id,
+        TrainingJob.status.in_({"queued", "running"}),
+        TrainingJob.archived_at.is_(None),
+    )
+    # Fencing: a late success may only be recorded by the attempt that still
+    # owns the job. ``token is None`` is a completion recorded outside a claimed
+    # attempt (allowed only while no attempt is active).
+    if token is None:
+        statement = statement.where(TrainingJob.active_attempt_id.is_(None))
+    else:
+        statement = statement.where(TrainingJob.active_attempt_id == token)
+    result = session.execute(
+        statement
+        .values(
+            status="succeeded",
+            completed_at=now,
+            updated_at=now,
+            metrics=dict(metrics or {}),
+            error_details=None,
+            artifact_reference=artifact_reference or job.artifact_reference,
+            active_attempt_id=None,
+            active_model_version=None,
+            queue_recovery_status="healthy",
+            queue_recovery_reason=None,
+        )
+        .returning(TrainingJob.id)
+    )
+    completed = result.scalar_one_or_none() is not None
+    if completed and token is not None:
+        session.execute(
+            update(TrainingAttempt)
+            .where(TrainingAttempt.id == token, TrainingAttempt.status == "running")
+            .values(status="succeeded", completed_at=now, updated_at=now)
+        )
+        session.refresh(job)
     session.flush()
+    return completed
 
 
 def fail_training_job(
@@ -283,6 +391,8 @@ def fail_training_job(
     error_details: str,
     retry_count: int | None = None,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    attempt_id: UUID | None = None,
+    error_type: str | None = None,
 ) -> TrainingJob:
     """Durably record a failed training attempt.
 
@@ -300,60 +410,216 @@ def fail_training_job(
     """
     attempts = int(job.retry_count or 0) + 1 if retry_count is None else int(retry_count)
     now = _utc_now()
-    job.retry_count = attempts
-    job.error_details = error_details
-    job.updated_at = now
-    if attempts > max_retries:
-        job.status = "failed"
-        job.completed_at = now
-        job.heartbeat_at = None
-        job.lease_duration_seconds = None
+    token = attempt_id or job.active_attempt_id
+    terminal = attempts > max_retries
+    statement = update(TrainingJob).where(
+        TrainingJob.id == job.id,
+        TrainingJob.status.in_({"queued", "running"}),
+        TrainingJob.archived_at.is_(None),
+    )
+    # Fencing: a late failure may only be recorded by the attempt that still
+    # owns the job. ``token is None`` means the caller is recording a failure
+    # outside a claimed attempt (e.g. a job that never started), which is only
+    # valid while no attempt is active.
+    if token is None:
+        statement = statement.where(TrainingJob.active_attempt_id.is_(None))
     else:
-        job.status = "queued"
-        job.started_at = None
-        # Clear the lease so the job can be re-claimed cleanly.
-        job.heartbeat_at = None
-        job.lease_duration_seconds = None
-    session.add(job)
+        statement = statement.where(TrainingJob.active_attempt_id == token)
+    result = session.execute(
+        statement
+        .values(
+            retry_count=attempts,
+            error_details=error_details,
+            updated_at=now,
+            status="failed" if terminal else "queued",
+            completed_at=now if terminal else None,
+            started_at=None,
+            heartbeat_at=None,
+            lease_duration_seconds=None,
+            active_attempt_id=None,
+            active_model_version=None,
+            queue_recovery_status="exhausted" if terminal else "waiting",
+            queue_recovery_reason=(
+                "Training retries exhausted." if terminal else "Training attempt failed; retry scheduled."
+            ),
+        )
+        .returning(TrainingJob.id)
+    )
+    if result.scalar_one_or_none() is not None:
+        if token is not None:
+            session.execute(
+                update(TrainingAttempt)
+                .where(TrainingAttempt.id == token, TrainingAttempt.status == "running")
+                .values(
+                    status="failed",
+                    completed_at=now,
+                    error_type=(error_type or "TrainingError")[:200],
+                    updated_at=now,
+                )
+            )
+        session.refresh(job)
     session.flush()
     return job
 
 
-def cancel_training_job(session: Session, job: TrainingJob) -> None:
-    """Request cancellation. A running job finishes its current attempt; a
-    queued job is marked cancelled before a worker claims it."""
-    job.status = "cancelled"
-    job.completed_at = _utc_now()
-    job.updated_at = job.completed_at
-    session.add(job)
+def cancel_training_job(
+    session: Session,
+    job: TrainingJob,
+    *,
+    attempt_id: UUID | None = None,
+) -> bool:
+    """Request cancellation with attempt fencing.
+
+    A queued job is marked cancelled before a worker claims it; a running job
+    may only be cancelled by the attempt that still owns it
+    (``active_attempt_id``). Returns ``True`` when the transition was applied,
+    ``False`` when a concurrent writer already changed the job (fencing lost).
+
+    The caller owns the commit. Terminal (``succeeded``/``failed``/``cancelled``)
+    and archived jobs are never cancelled.
+    """
+    token = attempt_id or job.active_attempt_id
+    now = _utc_now()
+    statement = update(TrainingJob).where(
+        TrainingJob.id == job.id,
+        TrainingJob.status.in_({"queued", "running"}),
+        TrainingJob.archived_at.is_(None),
+    )
+    # Fencing: a cancellation may only be recorded by the attempt that still
+    # owns the job. ``token is None`` (no active attempt) is valid only while
+    # no attempt is active, i.e. for a queued job.
+    if token is None:
+        statement = statement.where(TrainingJob.active_attempt_id.is_(None))
+    else:
+        statement = statement.where(TrainingJob.active_attempt_id == token)
+    result = session.execute(
+        statement
+        .values(
+            status="cancelled",
+            completed_at=now,
+            updated_at=now,
+            heartbeat_at=None,
+            lease_duration_seconds=None,
+            active_attempt_id=None,
+            active_model_version=None,
+            queue_recovery_status="healthy",
+            queue_recovery_reason=None,
+        )
+        .returning(TrainingJob.id)
+    )
+    cancelled = result.scalar_one_or_none() is not None
+    if cancelled:
+        session.refresh(job)
     session.flush()
+    return cancelled
 
 
-def reset_training_job_to_queued(session: Session, job: TrainingJob) -> None:
-    """Return a stalled ``running`` job to ``queued`` for retry."""
+def reset_training_job_to_queued(
+    session: Session,
+    job: TrainingJob,
+    *,
+    attempt_id: UUID | None = None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+) -> bool:
+    """Fence an expired attempt and return its job to the retry queue."""
     if job.status != "running":
-        return
-    job.status = "queued"
-    job.started_at = None
-    job.heartbeat_at = None
-    job.lease_duration_seconds = None
-    job.updated_at = _utc_now()
-    session.add(job)
+        return False
+    token = attempt_id or job.active_attempt_id
+    now = _utc_now()
+    attempts = int(job.retry_count or 0) + 1
+    exhausted = attempts > max_retries
+    result = session.execute(
+        update(TrainingJob)
+        .where(
+            TrainingJob.id == job.id,
+            TrainingJob.status == "running",
+            TrainingJob.active_attempt_id == token,
+            TrainingJob.archived_at.is_(None),
+        )
+        .values(
+            status="failed" if exhausted else "queued",
+            retry_count=attempts,
+            started_at=None,
+            completed_at=now if exhausted else None,
+            heartbeat_at=None,
+            lease_duration_seconds=None,
+            active_attempt_id=None,
+            active_model_version=None,
+            queue_recovery_status="exhausted" if exhausted else "waiting",
+            queue_recovery_reason=(
+                "Worker lease expired and retry limit was reached."
+                if exhausted
+                else "Worker lease expired; retry scheduled."
+            ),
+            updated_at=now,
+        )
+        .returning(TrainingJob.id)
+    )
+    if result.scalar_one_or_none() is None:
+        return False
+    if token is not None:
+        session.execute(
+            update(TrainingAttempt)
+            .where(TrainingAttempt.id == token, TrainingAttempt.status == "running")
+            .values(
+                status="lease_expired",
+                completed_at=now,
+                error_type="LeaseExpired",
+                updated_at=now,
+            )
+        )
+    if job.active_model_version:
+        from ml_project.registered_model_registry import (
+            fail_model_registration,
+            model_name_for_type,
+        )
+
+        fail_model_registration(
+            session,
+            workspace_id=job.workspace_id,
+            model_name=model_name_for_type(job.model_type),
+            version=job.active_model_version,
+            error_type="LeaseExpired",
+        )
+    session.refresh(job)
     session.flush()
+    return not exhausted
 
 
-def refresh_heartbeat(session: Session, job: TrainingJob) -> None:
+def refresh_heartbeat(
+    session: Session,
+    job: TrainingJob,
+    attempt_id: UUID | None = None,
+) -> bool:
     """Refresh the worker lease heartbeat for a running job.
 
     Extends ``heartbeat_at`` to the current time so the job is not treated as
     expired while the worker is still actively training. Safe to call
     periodically during long-running training.
     """
+    token = attempt_id or job.active_attempt_id
     now = _utc_now()
-    job.heartbeat_at = now
-    job.updated_at = now
-    session.add(job)
+    result = session.execute(
+        update(TrainingJob)
+        .where(
+            TrainingJob.id == job.id,
+            TrainingJob.status == "running",
+            TrainingJob.active_attempt_id == token,
+            TrainingJob.archived_at.is_(None),
+        )
+        .values(heartbeat_at=now, updated_at=now)
+        .returning(TrainingJob.id)
+    )
+    refreshed = result.scalar_one_or_none() is not None
+    if refreshed and token is not None:
+        session.execute(
+            update(TrainingAttempt)
+            .where(TrainingAttempt.id == token, TrainingAttempt.status == "running")
+            .values(heartbeat_at=now, updated_at=now)
+        )
+        session.refresh(job)
     session.flush()
+    return refreshed
 
 
 def is_lease_expired(job: TrainingJob, now: datetime | None = None) -> bool:
@@ -398,7 +664,10 @@ def recover_expired_lease_jobs(session: Session) -> list[TrainingJob]:
     # Fetch all running jobs and evaluate lease expiry in Python so we can
     # use the per-job heartbeat/lease fields rather than a single fixed cutoff.
     for job in session.scalars(
-        select(TrainingJob).where(TrainingJob.status == "running")
+        select(TrainingJob).where(
+            TrainingJob.status == "running",
+            TrainingJob.archived_at.is_(None),
+        )
     ).all():
         if is_lease_expired(job, now=now):
             reset_training_job_to_queued(session, job)
@@ -436,6 +705,8 @@ def job_is_requeueable(job: TrainingJob) -> bool:
     worker. Terminal states (``succeeded``/``failed``/``cancelled``) and jobs
     holding a *valid* lease are never requeued.
     """
+    if job.archived_at is not None:
+        return False
     if job.status == "queued":
         return True
     if job.status == "running":
@@ -457,9 +728,14 @@ def _latest_outbox_for_job(session: Session, job_id: UUID) -> TrainingOutbox | N
 
 
 def _insert_requeue_outbox(
-    session: Session, job: TrainingJob, *, reason: str
+    session: Session,
+    job: TrainingJob,
+    *,
+    reason: str,
+    idempotency_key: str | None = None,
+    next_attempt_at: datetime | None = None,
 ) -> TrainingOutbox:
-    """Insert one pending requeue record for ``job`` (no dedupe check)."""
+    """Insert one pending, durable queue intent for ``job``."""
     entry = TrainingOutbox(
         aggregate_type="training_job",
         aggregate_id=job.id,
@@ -471,13 +747,16 @@ def _insert_requeue_outbox(
             "workspace_id": str(job.workspace_id),
             "reason": reason,
             "retry_count": int(job.retry_count or 0),
+            "recovery_attempt": int(job.queue_recovery_attempts or 0),
         },
-        # Unique per attempt so the SDK idempotency key scopes to this
-        # specific republication rather than the original submission.
-        idempotency_key=f"{job.id}:requeue:{job.retry_count or 0}:{reason}",
+        idempotency_key=idempotency_key
+        or f"{job.id}:requeue:{job.retry_count or 0}:{job.queue_recovery_attempts or 0}:{reason}",
         status="pending",
+        next_attempt_at=next_attempt_at,
     )
     session.add(entry)
+    session.flush()
+    entry.payload = {**entry.payload, "outbox_id": str(entry.id)}
     session.flush()
     return entry
 
@@ -492,16 +771,23 @@ def requeue_training_job(
 
     Duplicate-publication control:
 
-    * A **stranded ``queued`` job is never given a second outbox row**; the
-      existing newest record is reused. Its message is either still pending
-      publication (``pending``) or already in the queue (``published``), and
-      the queue can redeliver it. Re-inserting would risk a duplicate message.
-    * Only a ``running`` job with an **expired lease** gets a new outbox row,
+    * If the newest outbox row is still ``pending`` it is reused unchanged, so a
+      job whose publication has not been attempted yet never gets a duplicate
+      intent.
+    * A ``queued`` job whose newest outbox row is **already published** but which
+      never produced a worker claim gets a **fresh pending intent**. Returning
+      the already-published row would leave the job stranded (the confirmed
+      production defect): the row is terminal, so no publisher would ever send a
+      new message for it. Each such recovery is recorded on the job
+      (``queue_recovery_attempts``/``queue_recovery_status``/
+      ``queue_recovery_reason``/``last_queue_recovery_at``).
+    * A ``running`` job with an **expired lease** also gets a new outbox row,
       because the message for its previous attempt was consumed by the worker
       that died.
 
     Duplicate *training* is prevented independently of the queue by the atomic
-    ``queued`` -> ``running`` claim in :func:`claim_training_job`.
+    ``queued`` -> ``running`` claim in :func:`claim_training_job` and the fenced
+    attempt token written by that claim.
 
     The caller owns the commit, so the status change and the outbox row commit
     together.
@@ -509,21 +795,43 @@ def requeue_training_job(
     Raises :class:`JobNotRequeueable` for terminal jobs or jobs whose lease is
     still valid.
     """
-    if job.status not in {"queued", "running"}:
+    if job.archived_at is not None or job.status not in {"queued", "running"}:
         raise JobNotRequeueable(job.id, job.status)
     if job.status == "running" and not is_lease_expired(job):
         raise JobNotRequeueable(job.id, "running (lease still valid)")
 
-    was_running = job.status == "running"
-    if was_running:
+    if job.status == "running":
         reset_training_job_to_queued(session, job)
+        if job.status != "queued":
+            # The attempt was fenced away (or exhausted) by a concurrent writer.
+            raise JobNotRequeueable(job.id, job.status)
 
-    if not was_running:
-        latest = _latest_outbox_for_job(session, job.id)
-        if latest is not None:
-            return latest  # reuse the existing intent; no duplicate row
+    latest = _latest_outbox_for_job(session, job.id)
+    if latest is not None and latest.status == "pending":
+        return latest
 
-    return _insert_requeue_outbox(session, job, reason=reason)
+    if job.queue_recovery_status == "exhausted":
+        raise JobNotRequeueable(job.id, "queued (recovery exhausted)")
+
+    now = _utc_now()
+    job.queue_recovery_attempts = int(job.queue_recovery_attempts or 0) + 1
+    job.queue_recovery_status = "recovering"
+    job.queue_recovery_reason = reason
+    job.last_queue_recovery_at = now
+    job.updated_at = now
+    session.add(job)
+    return _insert_requeue_outbox(
+        session,
+        job,
+        reason=reason,
+        # Includes the publisher-grid rows so an already-published intent can
+        # never be mistaken for this new one, and each recovery attempt gets a
+        # distinct idempotency key.
+        idempotency_key=(
+            f"{job.id}:requeue:{job.queue_recovery_attempts}:{reason}:"
+            f"{uuid4().hex}"
+        ),
+    )
 
 
 def requeue_expired_jobs(session: Session) -> list[TrainingJob]:
@@ -537,35 +845,86 @@ def requeue_expired_jobs(session: Session) -> list[TrainingJob]:
     """
     recovered = recover_expired_lease_jobs(session)
     for job in recovered:
-        # The job was already reset to ``queued``, so a recovered job always
-        # needs a fresh publication intent (its message was consumed by the
-        # worker that died).
-        _insert_requeue_outbox(session, job, reason="lease_expired")
+        if job.status == "queued":
+            job.queue_recovery_attempts = int(job.queue_recovery_attempts or 0) + 1
+            job.queue_recovery_status = "recovering"
+            job.queue_recovery_reason = "Worker lease expired; a new queue message is scheduled."
+            job.last_queue_recovery_at = _utc_now()
+            _insert_requeue_outbox(
+                session,
+                job,
+                reason="lease_expired",
+                idempotency_key=f"{job.id}:lease-expired:{job.retry_count}",
+            )
     return recovered
 
 
 def requeue_stranded_jobs(
     session: Session, *, older_than_seconds: int = 300
 ) -> list[TrainingJob]:
-    """Record republication intent for ``queued`` jobs that made no progress.
-
-    Covers a message lost *after* a worker acknowledged it (e.g. shutdown
-    between the DB commit and delivery confirmation). Only jobs whose last
-    update is older than ``older_than_seconds`` are considered, so a freshly
-    submitted job is never raced by this sweep.
-    """
-    cutoff = _utc_now() - timedelta(seconds=older_than_seconds)
+    """Republish stale queued jobs whose last outbox event was already sent."""
+    now = _utc_now()
     stranded: list[TrainingJob] = []
     for job in session.scalars(
-        select(TrainingJob).where(TrainingJob.status == "queued")
+        select(TrainingJob)
+        .where(
+            TrainingJob.status == "queued",
+            TrainingJob.archived_at.is_(None),
+        )
+        .with_for_update(skip_locked=True)
     ).all():
-        updated = job.updated_at or job.created_at
-        if updated is not None and updated.tzinfo is None:
-            updated = updated.replace(tzinfo=timezone.utc)
-        if updated is not None and updated > cutoff:
+        latest = _latest_outbox_for_job(session, job.id)
+        if latest is None or latest.status == "pending":
             continue
-        requeue_training_job(session, job, reason="stranded_queued")
+        if job.queue_recovery_status == "exhausted":
+            continue
+        attempts = int(job.queue_recovery_attempts or 0)
+        if attempts >= MAX_QUEUE_RECOVERY_ATTEMPTS:
+            job.queue_recovery_status = "exhausted"
+            job.queue_recovery_reason = (
+                "Automatic queue recovery limit reached; operator action is required."
+            )
+            job.updated_at = now
+            session.add(job)
+            continue
+
+        anchor = (
+            job.last_queue_message_at
+            or latest.last_delivered_at
+            or latest.published_at
+            or latest.updated_at
+            or job.created_at
+        )
+        if anchor is not None and anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=timezone.utc)
+        if older_than_seconds > 0:
+            # Bounded exponential backoff with deterministic jitter so a queue
+            # outage is retried progressively rather than in a tight loop. An
+            # ``older_than_seconds`` of 0 disables the wait (immediate sweep).
+            delay = max(
+                older_than_seconds,
+                _bounded_backoff(
+                    str(job.id), attempts + 1, base_seconds=older_than_seconds
+                ),
+            )
+            if anchor is not None and (now - anchor).total_seconds() < delay:
+                continue
+
+        job.queue_recovery_attempts = attempts + 1
+        job.queue_recovery_status = "recovering"
+        job.queue_recovery_reason = (
+            "No worker claim followed the last queue delivery; a fresh message is scheduled."
+        )
+        job.last_queue_recovery_at = now
+        session.add(job)
+        _insert_requeue_outbox(
+            session,
+            job,
+            reason="stranded_queued",
+            idempotency_key=f"{job.id}:stranded:{job.queue_recovery_attempts}",
+        )
         stranded.append(job)
+    session.flush()
     return stranded
 
 
@@ -588,20 +947,89 @@ def list_pending_outbox(
     )
 
 
+def claim_pending_outbox(
+    session: Session,
+    *,
+    limit: int = 100,
+    lease_seconds: int = 60,
+) -> list[TrainingOutbox]:
+    """Lease due outbox rows so overlapping publishers cannot race indefinitely.
+
+    ``FOR UPDATE SKIP LOCKED`` is used on PostgreSQL so concurrent publishers
+    pick disjoint rows instead of blocking. SQLite does not implement row
+    locking; there the single-writer model serializes publishers instead, and
+    the ``status`` guard in :func:`mark_outbox_published`/
+    :func:`bump_outbox_attempts` keeps the outcome consistent.
+    """
+    now = _utc_now()
+    entries = list(
+        session.scalars(
+            select(TrainingOutbox)
+            .where(
+                TrainingOutbox.status == "pending",
+                (TrainingOutbox.next_attempt_at.is_(None))
+                | (TrainingOutbox.next_attempt_at <= now),
+                (TrainingOutbox.publication_lease_expires_at.is_(None))
+                | (TrainingOutbox.publication_lease_expires_at <= now),
+            )
+            .order_by(TrainingOutbox.created_at.asc(), TrainingOutbox.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    for entry in entries:
+        entry.publication_lease_token = uuid4()
+        entry.publication_lease_expires_at = now + timedelta(seconds=lease_seconds)
+    session.flush()
+    return entries
+
+
 def mark_outbox_published(
     session: Session,
     entry: TrainingOutbox,
     *,
     message_id: str | None = None,
-) -> None:
-    """Durably record that an outbox entry was published to the queue."""
-    entry.status = "published"
-    entry.published_at = _utc_now()
-    entry.updated_at = entry.published_at
-    if message_id is not None:
-        entry.payload = {**dict(entry.payload or {}), "message_id": message_id}
-    session.add(entry)
+    lease_token: UUID | None = None,
+) -> bool:
+    """Durably record that an outbox entry was published to the queue.
+
+    Only a ``pending`` row can transition, so an overlapping publisher that
+    already recorded publication wins and this call reports ``False`` instead
+    of double-counting the attempt. When ``lease_token`` is supplied the update
+    is additionally fenced to the publisher that holds the lease.
+    """
+    now = _utc_now()
+    statement = update(TrainingOutbox).where(
+        TrainingOutbox.id == entry.id,
+        TrainingOutbox.status == "pending",
+    )
+    if lease_token is not None:
+        statement = statement.where(
+            TrainingOutbox.publication_lease_token == lease_token
+        )
+    result = session.execute(
+        statement.values(
+            status="published",
+            attempts=TrainingOutbox.attempts + 1,
+            published_at=now,
+            updated_at=now,
+            message_id=message_id,
+            payload={
+                **dict(entry.payload or {}),
+                **({"message_id": message_id} if message_id is not None else {}),
+            },
+            next_attempt_at=None,
+            publication_lease_token=None,
+            publication_lease_expires_at=None,
+            last_error=None,
+            last_error_type=None,
+        ).returning(TrainingOutbox.id)
+    )
+    published = result.scalar_one_or_none() is not None
+    if published:
+        session.refresh(entry)
     session.flush()
+    return published
 
 
 def bump_outbox_attempts(
@@ -609,12 +1037,131 @@ def bump_outbox_attempts(
     entry: TrainingOutbox,
     *,
     error: str | None = None,
+    error_type: str = "QueuePublishError",
+    max_attempts: int = MAX_OUTBOX_PUBLISH_ATTEMPTS,
+    lease_token: UUID | None = None,
+) -> bool:
+    """Record a failed publication attempt without publishing.
+
+    Distinguishes *permanent configuration errors* from transient failures:
+    a permanent error (missing/invalid credentials, unknown topic, deployment
+    resolution failure) exhausts the entry immediately and flags the job for an
+    operator, because retrying the same misconfiguration indefinitely only
+    hides the problem. Transient errors back off with bounded exponential
+    backoff + jitter and exhaust after ``max_attempts``.
+    """
+    now = _utc_now()
+    attempt = int(entry.attempts or 0) + 1
+    permanent = _is_permanent_publish_error(error_type, error)
+    exhausted = permanent or attempt >= max_attempts
+    values: dict[str, Any] = {
+        "attempts": attempt,
+        "updated_at": now,
+        "last_error": error,
+        "last_error_type": error_type[:200],
+        "publication_lease_token": None,
+        "publication_lease_expires_at": None,
+        "status": "failed" if exhausted else "pending",
+        "next_attempt_at": (
+            None
+            if exhausted
+            else now
+            + timedelta(
+                seconds=_bounded_backoff(
+                    str(entry.id), attempt, base_seconds=5, maximum_seconds=900
+                )
+            )
+        ),
+    }
+    statement = update(TrainingOutbox).where(
+        TrainingOutbox.id == entry.id,
+        TrainingOutbox.status == "pending",
+    )
+    if lease_token is not None:
+        statement = statement.where(
+            TrainingOutbox.publication_lease_token == lease_token
+        )
+    updated = session.execute(
+        statement.values(**values).returning(TrainingOutbox.id)
+    ).scalar_one_or_none() is not None
+    if updated:
+        session.refresh(entry)
+        if exhausted and entry.aggregate_type == "training_job":
+            session.execute(
+                update(TrainingJob)
+                .where(
+                    TrainingJob.id == entry.aggregate_id,
+                    TrainingJob.status == "queued",
+                    TrainingJob.archived_at.is_(None),
+                )
+                .values(
+                    queue_recovery_status="exhausted",
+                    queue_recovery_reason=(
+                        "Queue publication failed: permanent configuration error; "
+                        "operator action is required."
+                        if permanent
+                        else "Queue publication retries exhausted; operator action is required."
+                    ),
+                    updated_at=now,
+                )
+            )
+    session.flush()
+    return updated
+
+
+#: Retries are driven by queue message redelivery, not by a separate retry
+#: outbox row. When ``fail_training_job`` returns the job to ``queued`` with
+#: its lease cleared, the worker's ``process_message`` leaves the current
+#: queue message unacknowledged so the queue redelivers it after its
+#: visibility timeout; the persisted ``retry_count`` on the job row prevents
+#: double-counting. A dedicated retry outbox intent was considered and
+#: deliberately not implemented: the atomic queued -> running claim plus
+#: ``retry_count`` already give exactly-once training per attempt, and adding
+#: a second publication path would only duplicate the queue message.
+
+
+def record_queue_delivery(
+    session: Session,
+    *,
+    outbox_id: UUID | None,
+    message_id: str,
+    delivery_count: int,
 ) -> None:
-    """Record a failed publication attempt without publishing."""
-    entry.attempts = (entry.attempts or 0) + 1
-    entry.updated_at = _utc_now()
-    if error is not None:
-        entry.last_error = error
+    """Record the latest consumer delivery without logging message payload data."""
+    now = _utc_now()
+    if outbox_id is None:
+        return
+    entry = session.get(TrainingOutbox, outbox_id)
+    if entry is None:
+        return
+    entry.delivery_count = max(int(entry.delivery_count or 0), delivery_count)
+    entry.last_delivered_at = now
+    entry.acknowledged_at = None
+    job = session.get(TrainingJob, entry.aggregate_id)
+    if job is not None and job.status == "queued" and job.archived_at is None:
+        job.last_queue_message_at = now
+        job.queue_recovery_status = "recovering"
+        job.queue_recovery_reason = (
+            "Worker received the queue message; waiting for an atomic job claim."
+        )
+    session.add_all([entry, *([job] if job is not None else [])])
+    session.flush()
+
+
+def record_queue_acknowledgement(
+    session: Session,
+    *,
+    outbox_id: UUID | None,
+    message_id: str,
+) -> None:
+    if outbox_id is None:
+        return
+    entry = session.get(TrainingOutbox, outbox_id)
+    if entry is None:
+        return
+    if entry.message_id is not None and entry.message_id != message_id:
+        return
+    entry.acknowledged_at = _utc_now()
     session.add(entry)
     session.flush()
 

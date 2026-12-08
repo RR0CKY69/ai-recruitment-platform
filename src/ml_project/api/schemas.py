@@ -729,6 +729,10 @@ class RankingResponse(BaseModel):
     state: Literal["not_trained", "trainable", "experimental", "unavailable"]
     model_kind: Literal["heuristic", "trained"]
     basis: str
+    model_version_id: str | None = None
+    model_version: str | None = None
+    dataset_fingerprint: str | None = None
+    artifact_sha256: str | None = None
     readiness: dict[str, Any]
     limitations: list[str] = Field(default_factory=list)
     entries: list[RankingEntryResponse]
@@ -870,12 +874,14 @@ class SegmentationResponse(BaseModel):
     n_clusters: int
     silhouette_score: float | None = None
     model_version_id: str | None = None
+    model_version: str | None = None
     dataset_fingerprint: str | None = None
+    artifact_sha256: str | None = None
     features: list[dict[str, str]] = Field(default_factory=list)
     segments: list[SegmentationSegmentResponse] = Field(default_factory=list)
     assignments: list[SegmentationAssignmentResponse]
     excluded_attributes: list[str] = Field(default_factory=list)
-    stability_note: str
+    stability_note: str = "Supplementary stability analysis is not part of the registered model history."
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1055,3 +1061,87 @@ class TrainingReadinessResponse(BaseModel):
     workspace_id: UUID
     durable_training_available: bool
     models: list[ModelTrainingReadinessResponse]
+
+
+
+# ---------------------------------------------------------------------------
+# Operational health (durable training worker, outbox, registry)
+# ---------------------------------------------------------------------------
+
+
+class TrainingWorkerHealthEntry(BaseModel):
+    """Non-secret operational state for one worker process."""
+
+    worker_id: str
+    deployment_id: str | None = None
+    region: str
+    topic: str
+    consumer_group: str
+    status: str
+    configured: bool
+    healthy: bool
+    heartbeat_age_seconds: int | None = None
+    last_heartbeat_at: datetime | None = None
+    last_poll_success_at: datetime | None = None
+    last_poll_success_age_seconds: int | None = None
+    last_message_received_at: datetime | None = None
+    last_claim_at: datetime | None = None
+    last_job_completed_at: datetime | None = None
+    poll_error_count: int = 0
+    last_error_type: str | None = None
+    last_error_at: datetime | None = None
+    #: ``error`` classes raised by the last poll, if any (names only).
+    queue_configuration_matches: bool | None = None
+
+
+class QueuedJobSla(BaseModel):
+    """Counts of jobs exceeding SLA in each non-terminal state."""
+
+    queued_over_sla: int = 0
+    running_lease_expired: int = 0
+    failed_retry_exhausted: int = 0
+    oldest_queued_age_seconds: int | None = None
+    sla_seconds: int
+
+
+class OutboxHealth(BaseModel):
+    """Pending outbox publication state."""
+
+    pending_count: int = 0
+    oldest_pending_age_seconds: int | None = None
+    failed_count: int = 0
+
+
+class RegistryHealth(BaseModel):
+    """Shared PostgreSQL model registry consistency summary."""
+
+    registered_models: int = 0
+    pending_registrations: int = 0
+    failed_registrations: int = 0
+    active_inference_models: int = 0
+    #: Registered records whose artifact could not be found (checked lazily).
+    missing_artifacts: int | None = None
+    checksum_mismatches: int | None = None
+    artifact_verification: Literal["not_checked", "ok", "issues", "unavailable"] = "not_checked"
+    artifact_verification_note: str | None = None
+
+
+class TrainingHealthResponse(BaseModel):
+    """Protected operational health for the durable training pipeline.
+
+    ``status`` is one of ``healthy`` / ``degraded`` / ``unavailable``. A worker
+    is only reported healthy when it has *recently polled successfully*; being
+    configured or having attempted a poll is never enough.
+    """
+
+    status: Literal["healthy", "degraded", "unavailable"]
+    reasons: list[str] = Field(default_factory=list)
+    checked_at: datetime
+    durable_training_enabled: bool
+    worker_stale_after_seconds: int
+    workers: list[TrainingWorkerHealthEntry] = Field(default_factory=list)
+    any_worker_healthy: bool = False
+    outbox: OutboxHealth
+    queued_jobs: QueuedJobSla
+    registry: RegistryHealth
+    queue_configuration: dict[str, Any] = Field(default_factory=dict)

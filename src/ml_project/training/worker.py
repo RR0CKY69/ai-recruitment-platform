@@ -30,7 +30,12 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ml_project.models import TrainingOutbox
+
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities import segmentation, suitability
@@ -60,10 +65,9 @@ from ml_project.training.repository import (
     fail_training_job,
     get_training_job,
     is_lease_expired,
-    list_pending_outbox,
-    mark_outbox_published,
     refresh_heartbeat,
     requeue_expired_jobs,
+    requeue_stranded_jobs,
     reset_training_job_to_queued,
 )
 
@@ -412,6 +416,59 @@ def _current_attempt_has_lease(
     return _attempt_has_lease(fresh)
 
 
+def _register_in_shared_registry(
+    session: Session, job: TrainingJob, result: TrainingResult
+) -> None:
+    """Mirror the just-trained model into the shared PostgreSQL registry.
+
+    Best-effort in local/test mode (no Tigris): the registration row is still
+    written so the API can discover it. In Tigris mode any upload/verification
+    failure raises, which the caller records as a failed attempt -- a job is
+    never marked succeeded without a durable, verified artifact.
+    """
+    if not result.model_version_id:
+        logger.warning(
+            "training.shared_registry_skipped job_id=%s reason=no_model_version",
+            job.id,
+        )
+        return
+    from ml_project.registered_model_registry import model_name_for_type
+    from ml_project.training.shared_registry import (
+        SharedRegistryError,
+        sync_local_registration_to_shared,
+    )
+
+    local_root = default_registry_root()
+    model_name = model_name_for_type(job.model_type)
+    version = str(result.model_version_id)
+    if not (local_root / "artifacts" / f"{model_name}__{version}.joblib").is_file():
+        # No local artifact was produced (e.g. a trainer that raised before
+        # writing, or a test stub). There is nothing to upload, so the job must
+        # be reported as failed rather than silently marked succeeded.
+        raise SharedRegistryError(
+            f"Local artifact missing for {model_name} {version}; cannot register."
+        )
+
+    registration = sync_local_registration_to_shared(
+        session,
+        workspace_id=job.workspace_id,
+        job=job,
+        model_name=model_name,
+        version=version,
+        local_registry_root=local_root,
+        attempt_id=job.active_attempt_id,
+    )
+    logger.info(
+        "training.shared_registry_registered job_id=%s model_name=%s version=%s "
+        "artifact_key=%s already_registered=%s",
+        job.id,
+        registration.model_name,
+        registration.version,
+        registration.artifact_key,
+        registration.already_registered,
+    )
+
+
 def process_message(
     message: outbox.QueuedMessage,
     session_factory: Callable[[], Session],
@@ -597,6 +654,11 @@ def process_message(
                 )
                 session.rollback()
                 return
+            # Commit the authoritative shared registry row *before* the job is
+            # marked succeeded, so a job can never report success without a
+            # discoverable, checksum-verified registration. This runs inside the
+            # same transaction as the success transition.
+            _register_in_shared_registry(session, claimed, result)
             complete_training_job(
                 session,
                 claimed,
@@ -685,96 +747,190 @@ def process_message(
 # ---------------------------------------------------------------------------
 
 
+def _retire_outbox_entry(
+    session: Session,
+    entry: "TrainingOutbox",
+    *,
+    reason: str,
+    log: logging.Logger,
+) -> None:
+    """Mark a dead intent ``cancelled`` so it is never published.
+
+    A terminal (or missing) job must not be resurrected by a stale intent. The
+    row is retired rather than marked ``published`` so it is not mistaken for a
+    successful publication.
+    """
+    now = _utc_now()
+    session.execute(
+        update(_outbox_model())
+        .where(
+            _outbox_model().id == entry.id,
+            _outbox_model().status == "pending",
+        )
+        .values(
+            status="cancelled",
+            last_error=reason,
+            last_error_type="JobNotPublishable",
+            publication_lease_token=None,
+            publication_lease_expires_at=None,
+            updated_at=now,
+        )
+    )
+    session.flush()
+    log.info(
+        "training.outbox_retired outbox_id=%s job_id=%s reason=%s",
+        entry.id,
+        entry.aggregate_id,
+        reason,
+    )
+
+
 def recover_unpublished_outbox(
     session_factory: Callable[[], Session],
     publisher: outbox.OutboxPublisher | None = None,
+    *,
+    limit: int = 100,
 ) -> int:
-    """Publish any outbox entries still marked ``pending``.
+    """Publish outbox entries that are due and still ``pending``.
 
     Called on worker startup and periodically by the worker loop so a job whose
     publication never happened (API crashed after commit, queue outage, or a
-    recovered job re-queued by ``requeue_expired_jobs``) reaches the queue.
+    recovered job re-queued by ``requeue_expired_jobs``/``requeue_stranded_jobs``)
+    reaches the queue.
 
-    Duplicate-publication control: an entry is published **once** and is
-    immediately flipped to ``published``; a failure bumps ``attempts`` and
-    leaves it ``pending`` for the next sweep. Because the flip is committed
-    right after the publish, an overlapping sweep cannot re-publish an entry
-    already marked ``published``. Any residual duplicate is harmless: the
-    message is idempotency-keyed and the worker's atomic claim prevents
-    duplicate training.
+    Guarantees:
 
-    Entries whose job is already terminal are retired without publishing, so a
-    stale intent never resurrects a finished job. Entries for a job held under
-    a *valid* lease are skipped, because publishing would only produce a
-    message the atomic claim immediately declines.
+    * **No external call inside a database transaction.** Each entry is claimed
+      in a short transaction (``FOR UPDATE SKIP LOCKED`` on PostgreSQL, see
+      :func:`claim_pending_outbox`), then the queue publish happens with no
+      transaction open, then the result is recorded in a second short
+      transaction. A slow queue can never hold row locks.
+    * **Idempotent publication.** The ``pending`` guard in
+      :func:`mark_outbox_published` means an entry is flipped exactly once, even
+      with overlapping sweeps. A residual duplicate message is harmless: the
+      worker's atomic claim prevents duplicate training.
+    * **Crash-safe.** If the process dies after publishing but before recording
+      it, the entry stays ``pending`` and is republished after its backoff. The
+      idempotency key makes the redelivery a no-op at the queue.
+    * **Bounded retries with backoff.** A failed publication bumps ``attempts``
+      and schedules ``next_attempt_at`` with bounded exponential backoff + jitter;
+      after ``MAX_OUTBOX_PUBLISH_ATTEMPTS`` the entry is ``failed`` and the job
+      is flagged ``queue_recovery_status='exhausted'`` for an operator.
+    * **Dead intents retired.** An entry whose job is terminal, archived, or
+      missing is cancelled, never published.
     """
+    from ml_project.training.repository import (  # local import: avoid cycle
+        claim_pending_outbox,
+        mark_outbox_published,
+    )
+
     publisher = publisher or outbox.get_outbox_publisher()
     published = 0
+
+    # 1. Lease a batch in one short transaction.
     with session_factory() as session:
-        entries = list_pending_outbox(session)
-        if entries:
-            logger.info("training.outbox_sweep_start pending=%s", len(entries))
-        for entry in entries:
+        entries = claim_pending_outbox(session, limit=limit)
+        leased = [(entry.id, entry.publication_lease_token) for entry in entries]
+        session.commit()
+
+    if not leased:
+        return 0
+    logger.info("training.outbox_sweep_start leased=%s", len(leased))
+
+    for outbox_id, lease_token in leased:
+        # 2. Read the entry + its job in a short transaction, with no queue call.
+        with session_factory() as session:
+            entry = session.get(_outbox_model(), outbox_id)
+            if entry is None or entry.status != "pending":
+                continue
             job = session.get(TrainingJob, entry.aggregate_id)
-            if job is None or job.status in _TERMINAL_STATUSES:
-                mark_outbox_published(session, entry, message_id=None)
+            if job is None:
+                _retire_outbox_entry(session, entry, reason="job_missing", log=logger)
                 session.commit()
-                logger.info(
-                    "training.outbox_retired outbox_id=%s job_id=%s job_status=%s reason=terminal_or_missing",
-                    entry.id,
-                    entry.aggregate_id,
-                    job.status if job is not None else None,
+                continue
+            if job.status in _TERMINAL_STATUSES or job.archived_at is not None:
+                _retire_outbox_entry(
+                    session,
+                    entry,
+                    reason=f"job_terminal:{job.status}",
+                    log=logger,
                 )
+                session.commit()
                 continue
             if job.status == "running" and not is_lease_expired(job):
+                # Publishing would only produce a message the atomic claim
+                # immediately declines. Release the lease so a later sweep can
+                # publish once the job is actually stranded again.
+                entry.publication_lease_token = None
+                entry.publication_lease_expires_at = None
+                session.add(entry)
+                session.commit()
                 logger.debug(
                     "training.outbox_skipped outbox_id=%s job_id=%s reason=valid_lease",
                     entry.id,
                     entry.aggregate_id,
                 )
                 continue
-            try:
-                message_id = publisher.publish(
-                    topic=entry.topic,
-                    payload=dict(entry.payload or {}),
-                    idempotency_key=entry.idempotency_key,
-                )
-                mark_outbox_published(session, entry, message_id=message_id)
-                session.commit()
+            topic = entry.topic
+            payload = dict(entry.payload or {})
+            idempotency_key = entry.idempotency_key
+            job_id = job.id
+            session.commit()
+
+        # 3. Publish with NO transaction open.
+        try:
+            message_id = publisher.publish(
+                topic=topic,
+                payload=payload,
+                idempotency_key=idempotency_key,
+            )
+        except BaseException as exc:  # noqa: BLE001 - keep trying other entries
+            with session_factory() as session:
+                failed = session.get(_outbox_model(), outbox_id)
+                if failed is not None:
+                    bump_outbox_attempts(
+                        session,
+                        failed,
+                        error=str(exc),
+                        error_type=type(exc).__name__,
+                        lease_token=lease_token,
+                    )
+                    session.commit()
+            logger.error(
+                "training.outbox_publish_failed outbox_id=%s job_id=%s topic=%s error_type=%s error=%s",
+                outbox_id,
+                job_id,
+                topic,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            continue
+
+        # 4. Record the publication in a second short transaction.
+        with session_factory() as session:
+            stored = session.get(_outbox_model(), outbox_id)
+            if stored is not None and mark_outbox_published(
+                session, stored, message_id=message_id, lease_token=lease_token
+            ):
                 published += 1
                 logger.info(
                     "training.outbox_published outbox_id=%s job_id=%s topic=%s message_id=%s reason=sweep",
-                    entry.id,
-                    entry.aggregate_id,
-                    entry.topic,
+                    outbox_id,
+                    job_id,
+                    topic,
                     message_id,
                 )
-            except BaseException as exc:  # noqa: BLE001 - keep trying remaining entries
-                try:
-                    session.rollback()
-                except BaseException:  # noqa: BLE001 - rollback is best-effort
-                    logger.warning(
-                        "training.outbox_rollback_failed outbox_id=%s", entry.id, exc_info=True
-                    )
-                try:
-                    bump_outbox_attempts(session, entry, error=str(exc))
-                    session.commit()
-                except BaseException:  # noqa: BLE001 - diagnostics only
-                    logger.warning(
-                        "training.outbox_attempt_record_failed outbox_id=%s",
-                        entry.id,
-                        exc_info=True,
-                    )
-                logger.error(
-                    "training.outbox_publish_failed outbox_id=%s job_id=%s topic=%s error_type=%s error=%s",
-                    entry.id,
-                    entry.aggregate_id,
-                    entry.topic,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=True,
-                )
+            session.commit()
+
     return published
+
+
+def _outbox_model():
+    """Return the ``TrainingOutbox`` model without a module-level import cycle."""
+    from ml_project.models import TrainingOutbox
+
+    return TrainingOutbox
 
 
 # ---------------------------------------------------------------------------
@@ -805,6 +961,10 @@ class Worker:
         self._errors = 0
         self._poll_errors = 0
         self._last_sweep: float = 0.0
+        from ml_project.training.health import new_worker_id
+
+        #: Stable non-secret identity for this process's health row.
+        self.worker_id = new_worker_id()
 
     def _install_signal_handlers(self) -> None:
         def handle(signum, frame):
@@ -820,16 +980,28 @@ class Worker:
     def recover(self) -> None:
         """Recover interrupted jobs and unpublished outbox entries on startup.
 
-        Recovery uses ``requeue_expired_jobs`` so every recovered job gets a
-        pending outbox record in the same transaction; the outbox sweep below
-        then republishes it. This closes the gap where a recovered job would sit
-        in ``queued`` with nothing to drive it when the queue is reachable.
+        Three recovery classes run, each writing a durable pending intent in the
+        same transaction as the status change, and then the outbox sweep below
+        republishes them:
+
+        * expired ``running`` jobs (:func:`requeue_expired_jobs`),
+        * ``queued`` jobs whose message was published but never claimed
+          (:func:`requeue_stranded_jobs`) -- the confirmed production defect,
+        * ``pending`` outbox entries from a crash or queue outage
+          (:func:`recover_unpublished_outbox`).
         """
         with self.session_factory() as session:
             stale = requeue_expired_jobs(session)
+            stranded = requeue_stranded_jobs(session)
             session.commit()
         if stale:
             logger.warning("training.requeued_stalled_jobs count=%s", len(stale))
+        if stranded:
+            logger.warning(
+                "training.requeued_stranded_queued_jobs count=%s job_ids=%s",
+                len(stranded),
+                [str(job.id) for job in stranded],
+            )
         try:
             published = recover_unpublished_outbox(self.session_factory)
             logger.info("training.startup_outbox_recovery published=%s", published)
@@ -842,14 +1014,21 @@ class Worker:
             )
 
     def sweep(self) -> int:
-        """Periodic recovery: requeue expired jobs, then publish pending outbox.
+        """Periodic recovery: requeue expired/stranded jobs, then publish pending outbox.
 
         Cheap enough to run on every few seconds because both queries are
         indexed on status. Returns the number of messages published.
         """
         with self.session_factory() as session:
             requeue_expired_jobs(session)
+            stranded = requeue_stranded_jobs(session)
             session.commit()
+        if stranded:
+            logger.warning(
+                "training.requeued_stranded_queued_jobs count=%s job_ids=%s reason=sweep",
+                len(stranded),
+                [str(job.id) for job in stranded],
+            )
         try:
             return recover_unpublished_outbox(self.session_factory)
         except BaseException as exc:  # noqa: BLE001 - queue unavailable; retry next sweep
@@ -877,7 +1056,7 @@ class Worker:
             5,
         )
         try:
-            return self.consumer.poll(limit=5)
+            messages = self.consumer.poll(limit=5)
         except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
             self._poll_errors += 1
             # Log the first failure at error level, then throttle repeats so a
@@ -890,7 +1069,30 @@ class Worker:
                     exc,
                     exc_info=self._poll_errors <= 3,
                 )
+            # Record the failure so health shows a degraded worker. A failed
+            # poll attempt is NOT reported as a successful poll.
+            self._record_health("poll_failure", error_type=type(exc).__name__)
             return []
+        # A successful poll (even with zero messages) proves the worker can
+        # reach the queue; that is what distinguishes "idle but healthy" from
+        # "configured but not actually consuming".
+        self._record_health("poll_success", poll_error_count=self._poll_errors)
+        return messages
+
+    def _record_health(self, event: str, *, error_type: str | None = None, poll_error_count: int = 0) -> None:
+        """Best-effort worker heartbeat write; never breaks the loop."""
+        try:
+            from ml_project.training.health import try_record_worker_event
+
+            try_record_worker_event(
+                self.session_factory,
+                self.worker_id,
+                event=event,
+                error_type=error_type,
+                poll_error_count=poll_error_count,
+            )
+        except BaseException:  # noqa: BLE001 - health is diagnostics, not control flow
+            logger.warning("training.worker_health_write_failed event=%s", event, exc_info=True)
 
     def run_once(self) -> bool:
         """Poll for and process a single message. Returns True if a message was handled."""
@@ -901,6 +1103,8 @@ class Worker:
         for message in messages:
             if self.shutdown.is_set():
                 break
+            # Record receipt of the message (not merely that a poll happened).
+            self._record_health("message_received")
             try:
                 process_message(message, self.session_factory, max_retries=self.max_retries)
                 self._processed += 1

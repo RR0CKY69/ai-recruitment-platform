@@ -133,6 +133,10 @@ def rank_job_candidates(
             state="experimental",
             model_kind="trained",
             basis="Registered workspace-trained ranking model",
+            model_version_id=trained.get("model_version_id"),
+            model_version=trained.get("model_version"),
+            dataset_fingerprint=trained.get("dataset_fingerprint"),
+            artifact_sha256=trained.get("artifact_sha256"),
             readiness=ranking.ranking_readiness(session, workspace_id=payload.workspace_id),
             limitations=[
                 "Trained ranking is experimental and requires human review.",

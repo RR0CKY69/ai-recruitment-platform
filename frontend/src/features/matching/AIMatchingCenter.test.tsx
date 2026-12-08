@@ -17,6 +17,7 @@ const fetchTrainingJob = vi.fn()
 const fetchTrainingReadiness = vi.fn()
 const submitAllEligibleModels = vi.fn()
 const clearTrainingHistory = vi.fn()
+const fetchModelExperiments = vi.fn()
 
 vi.mock('../ml-models/api', () => ({
   submitModelTraining: (...args: unknown[]) => submitModelTraining(...args),
@@ -25,6 +26,7 @@ vi.mock('../ml-models/api', () => ({
   fetchTrainingReadiness: (...args: unknown[]) => fetchTrainingReadiness(...args),
   submitAllEligibleModels: (...args: unknown[]) => submitAllEligibleModels(...args),
   clearTrainingHistory: (...args: unknown[]) => clearTrainingHistory(...args),
+  fetchModelExperiments: (...args: unknown[]) => fetchModelExperiments(...args),
 }))
 
 import {
@@ -89,6 +91,7 @@ function setup() {
   fetchTrainingHistory.mockResolvedValue([])
   fetchTrainingJob.mockResolvedValue(undefined)
   submitModelTraining.mockReset()
+  fetchModelExperiments.mockResolvedValue({ available: false, experiments: [] })
 }
 
 function renderCenter(wsId = 'ws-1') {
@@ -193,11 +196,11 @@ test('one dynamic output replaces the previous model output', async () => {
   await user.click(await screen.findByRole('button', { name: 'Run Suitability Prediction' }))
   expect(await screen.findByText('Suitability Candidate')).toBeInTheDocument()
   expect(predictSuitability).toHaveBeenCalledWith('ws-1', 'job-1')
-  expect(screen.getByText('Algorithm: Random Forest Classifier')).toBeInTheDocument()
+  expect(screen.getByText('Algorithm: RandomForestClassifier · 0.1.634-exp')).toBeInTheDocument()
   expect(screen.getByText('Execution status: Completed')).toBeInTheDocument()
   expect(screen.getByText(/Uncalibrated class probabilities.*human reviewer remains responsible/)).toBeInTheDocument()
 
-  await user.click(screen.getByRole('button', { name: 'Run Candidate Ranking (heuristic)' }))
+  await user.click(screen.getByRole('button', { name: 'Run Candidate Ranking' }))
   expect(await screen.findByText('Ranked Candidate')).toBeInTheDocument()
   expect(screen.queryByText('Suitability Candidate')).not.toBeInTheDocument()
   expect(screen.getAllByRole('region', { name: 'Model output' })).toHaveLength(1)

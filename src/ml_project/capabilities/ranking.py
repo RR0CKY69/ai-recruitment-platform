@@ -1,15 +1,16 @@
-"""Capability 2 — candidate ranking (learning-to-rank readiness + harness).
+"""Capability 2 — candidate ranking (experimental regression ranker + harness).
 
-Ranking is *not trained* today: with 8 job groups and 3-12 graded pairs per
-job, no validation fold holds enough fully labeled, multi-level jobs to
-produce a stable NDCG@5. Rather than fabricate a ranker, this module:
+The registered experimental snapshot is a pointwise
+``RandomForestRegressor``. It is deliberately separate from the unchanged
+TF-IDF baseline and from suitability classification:
 
 - defines the reusable ranking contract over per-pair relevance scores,
 - reuses the existing ``evaluation`` metrics (NDCG@5, P@5, R@10),
 - computes a measured, per-fold readiness assessment against the real
   training dataset,
 
-so a learned ranker can be plugged in once the data gate is met.
+The readiness calculation remains available for future retraining, but normal
+inference uses the exact registered ``1.0.2-exp`` artifact.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities.status import CapabilityUnavailable
+from ml_project.artifact_storage import get_artifact_storage
 from ml_project.capabilities.suitability import CLASS_LABELS
 from ml_project.config import get_artifact_storage_settings
 from ml_project.evaluation import evaluate_job_ranking
@@ -75,6 +77,7 @@ def evaluate_ranked_job(
 
 
 RANKING_MODEL_NAME = "candidate-ranking"
+RANKING_MODEL_VERSION = "1.0.2-exp"
 
 
 def predict_trained_job_ranking(
@@ -93,19 +96,36 @@ def predict_trained_job_ranking(
         registry = ModelRegistry(
             registry_root if registry_root is not None else default_registry_root()
         )
+        settings = get_artifact_storage_settings()
         records = [
             record
             for record in registry.list_models()
             if record.get("model_name") == RANKING_MODEL_NAME
+            and record.get("version") == RANKING_MODEL_VERSION
             and record.get("lifecycle_status") != "rejected"
             and (record.get("extra") or {}).get("workspace_id") == str(job.workspace_id)
         ]
+        if not records and settings.is_tigris:
+            metadata = get_artifact_storage(settings, read_only=True).download_metadata(
+                RANKING_MODEL_VERSION
+            )
+            if (
+                metadata.get("model_name") == RANKING_MODEL_NAME
+                and metadata.get("version") == RANKING_MODEL_VERSION
+                and (metadata.get("extra") or {}).get("workspace_id") == str(job.workspace_id)
+            ):
+                records = [{
+                    **metadata,
+                    "model_name": RANKING_MODEL_NAME,
+                    "version": RANKING_MODEL_VERSION,
+                    "model_version_id": f"{RANKING_MODEL_NAME}__{RANKING_MODEL_VERSION}",
+                    "dataset_fingerprint": metadata.get("dataset_fingerprint"),
+                }]
         if not records:
             return None
         record = max(records, key=lambda item: str(item.get("registered_at_utc", "")))
         model_id = ModelVersionID(RANKING_MODEL_NAME, str(record["version"]))
 
-        settings = get_artifact_storage_settings()
         if settings.is_tigris:
             from ml_project.artifact_storage import get_artifact_storage
             storage = get_artifact_storage(settings, read_only=True)
@@ -155,13 +175,16 @@ def predict_trained_job_ranking(
 
         import pandas as pd
         frame = pd.concat(rows, axis=0)
-        classes = getattr(estimator, "classes_", np.asarray([]))
-        probabilities = estimator.predict_proba(frame)
-        scores = np.zeros(probabilities.shape[0], dtype=float)
-        for cls, weight in ((0, 0.0), (1, 1.0), (2, 2.0)):
-            matches = np.where(classes == cls)[0]
-            if matches.size:
-                scores += weight * probabilities[:, matches[0]]
+        # Continuous regression scores directly from RandomForestRegressor.
+        # This is a pointwise regression ranking model: the regressor was
+        # trained on continuous expected-relevance targets (reviewed labels
+        # as floats), not on discrete class probabilities.
+        if estimator.__class__.__name__ != "RandomForestRegressor":
+            raise CapabilityUnavailable(
+                CAPABILITY_KEY,
+                f"registered ranking artifact is {estimator.__class__.__name__}, expected RandomForestRegressor",
+            )
+        scores = estimator.predict(frame)
         entries = [
             {
                 "candidate_id": candidate_id,
@@ -175,7 +198,9 @@ def predict_trained_job_ranking(
             "model_type": "ranking",
             "model_kind": "trained",
             "model_version_id": record["model_version_id"],
+            "model_version": str(record["version"]),
             "dataset_fingerprint": record["dataset_fingerprint"],
+            "artifact_sha256": (metadata.get("artifact") or {}).get("sha256"),
             "metrics": record.get("metrics", {}),
             "entries": [
                 {
@@ -187,7 +212,7 @@ def predict_trained_job_ranking(
                     "explanation_components": {},
                     "rationale": [
                         "Ordered by a registered, workspace-trained ranking model.",
-                        "Training probabilities are decision support and require human review.",
+                        "Pointwise regression scores are decision support and require human review.",
                     ],
                     "tie_break_explanation": "Candidate ID ascending breaks equal scores.",
                 }

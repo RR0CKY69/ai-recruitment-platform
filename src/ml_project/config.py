@@ -574,7 +574,7 @@ def is_durable_training_available() -> bool:
     """Return whether durable (asynchronous) training is activated.
 
     Durable training requires the persistent training-job store (migration
-    ``a1b2c3d4e5f6``) and a background worker (Vercel Daemon) to be deployed
+    ``d6e7f8a9b0c1``) and a background worker (Vercel Daemon) to be deployed
     and configured. It is opt-in via ``ML_DURABLE_TRAINING_ENABLED`` so the
     existing synchronous behaviour is unchanged until operations enables it.
     """

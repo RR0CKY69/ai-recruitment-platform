@@ -589,7 +589,7 @@ def test_catalog_covers_all_five_capabilities(db, seeded, tmp_path):
         capability for capability in catalog["capabilities"] if capability["key"] == "suitability"
     )
     assert suitability_status["limitations"][0].startswith(
-        "Model 0.1.1-exp was trained on 9 pairs across 3 job groups."
+        "Model 0.1.634-exp was trained on 9 pairs across 3 job groups."
     )
     # The model's historical training snapshot is distinguished from the
     # current eligible dataset so a stale-looking count cannot be misread.
@@ -613,3 +613,44 @@ def test_catalog_covers_all_five_capabilities(db, seeded, tmp_path):
     assert readiness["segmentation"]["eligible_pairs"] == 0
     assert readiness["segmentation"]["required_pairs"] == 0
     assert readiness["segmentation"]["can_train_now"] is False
+
+
+def test_suitability_falls_back_when_shared_registry_table_missing(
+    db, seeded, tmp_path, monkeypatch
+):
+    """M1: a missing ``registered_models`` table (migration not applied) must
+    not 500 suitability inference; it falls back to the local pinned model."""
+    from sqlalchemy.exc import NoSuchTableError
+
+    registry = _registry_with_snapshot(db, tmp_path / "registry")
+    job = seeded["jobs"][0]
+    candidates = [
+        assoc.candidate
+        for assoc in db.scalars(
+            select(JobCandidate).where(JobCandidate.job_id == job.id)
+        ).all()
+    ]
+
+    original_scalar = db.scalar
+    calls = {"n": 0}
+
+    def flaky_scalar(statement, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Simulate the shared registry tables not existing yet.
+            raise NoSuchTableError("registered_models")
+        return original_scalar(statement, *args, **kwargs)
+
+    monkeypatch.setattr(db, "scalar", flaky_scalar)
+
+    result = suitability.predict_job_suitability(
+        db, job, candidates, registry_root=registry.root
+    )
+
+    # Inference succeeded via the local pinned model, not a 500.
+    assert result["state"] == "experimental"
+    assert result["model_version_id"] == (
+        f"{suitability.MODEL_NAME}__{suitability.MODEL_VERSION}"
+    )
+    assert len(result["predictions"]) == 3
+    assert calls["n"] == 1  # the shared-registry query was the one that failed

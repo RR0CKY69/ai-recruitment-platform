@@ -16,6 +16,7 @@ const fetchTrainingHistory = vi.fn()
 const fetchTrainingReadiness = vi.fn()
 const clearTrainingHistory = vi.fn()
 const submitAllEligibleModels = vi.fn()
+const fetchTrainingHealth = vi.fn()
 
 vi.mock('../ml-models/api', () => ({
   clearTrainingHistory: (...args: unknown[]) => clearTrainingHistory(...args),
@@ -23,9 +24,42 @@ vi.mock('../ml-models/api', () => ({
   fetchTrainingHistory: (...args: unknown[]) => fetchTrainingHistory(...args),
   fetchTrainingReadiness: (...args: unknown[]) => fetchTrainingReadiness(...args),
   submitAllEligibleModels: (...args: unknown[]) => submitAllEligibleModels(...args),
+  fetchTrainingHealth: (...args: unknown[]) => fetchTrainingHealth(...args),
 }))
 
 const WORKSPACE_ID = 'workspace-1'
+
+function healthStub() {
+  return {
+    status: 'healthy',
+    reasons: [],
+    checked_at: new Date().toISOString(),
+    durable_training_enabled: true,
+    worker_stale_after_seconds: 120,
+    workers: [],
+    any_worker_healthy: true,
+    outbox: { pending_count: 0, oldest_pending_age_seconds: null, failed_count: 0 },
+    queued_jobs: {
+      queued_over_sla: 0,
+      running_lease_expired: 0,
+      failed_retry_exhausted: 0,
+      oldest_queued_age_seconds: null,
+      sla_seconds: 300,
+    },
+    registry: {
+      registered_models: 0,
+      pending_registrations: 0,
+      failed_registrations: 0,
+      active_inference_models: 0,
+      artifact_verification: 'not_checked',
+    },
+    queue_configuration: {
+      topic: 'training-jobs',
+      consumer_group: 'ml-training-worker',
+      region: 'iad1',
+    },
+  }
+}
 
 function readiness(canTrain = true) {
   return {
@@ -123,8 +157,10 @@ beforeEach(() => {
   fetchTrainingReadiness.mockReset()
   clearTrainingHistory.mockReset()
   submitAllEligibleModels.mockReset()
+  fetchTrainingHealth.mockReset()
   fetchTrainingHistory.mockResolvedValue([])
   fetchTrainingReadiness.mockResolvedValue(readiness())
+  fetchTrainingHealth.mockResolvedValue(healthStub())
 })
 
 afterEach(() => {

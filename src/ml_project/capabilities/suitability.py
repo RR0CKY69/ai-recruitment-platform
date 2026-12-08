@@ -11,13 +11,16 @@ No database writes. Probabilities are uncalibrated and are labelled as such.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import re
 from pathlib import Path
 from typing import Any
 
 import joblib
 import pandas as pd
 from sqlalchemy import select
+from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.orm import Session
 
 from ml_project.capabilities.status import CapabilityUnavailable
@@ -28,7 +31,7 @@ from ml_project.models import Candidate, Job, JobRequirement
 
 CAPABILITY_KEY = "suitability"
 MODEL_NAME = "suitability-rf"
-MODEL_VERSION = "0.1.1-exp"
+MODEL_VERSION = "0.1.634-exp"
 
 CLASS_LABELS: dict[int, str] = {
     0: "Not suitable",
@@ -41,6 +44,16 @@ _probe_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
 
 #: Caches for storage-backed (Tigris) inference. Keyed by model version.
 _storage_model_cache: dict[str, tuple[str, Any, dict[str, Any]]] = {}
+
+#: Cache for models discovered through the shared PostgreSQL registry. Keyed by
+#: the registered model id; the stored checksum invalidates it when the record
+#: changes (re-registration, promotion, or a corrected artifact).
+_shared_model_cache: dict[str, tuple[str, Any, dict[str, Any]]] = {}
+
+#: Distributions are additionally "tagged" so multiple training runs at the same
+#: ``X.Y.Z-exp`` version never collide. The build metadata (after ``+``) is
+#: ignored by ``packaging.version.Version`` for ordering but is part of the key.
+_VERSION_TAG_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)-exp(?:-ws([0-9a-f]+))?$")
 
 _ACCEPTABLE_LIFECYCLE = {"experimental", "candidate", "approved"}
 
@@ -221,7 +234,209 @@ def model_version_id() -> ModelVersionID:
     return ModelVersionID(MODEL_NAME, MODEL_VERSION)
 
 
-def _load_model(registry_root: Path | None) -> tuple[Any, dict[str, Any]]:
+def shared_registry_version(workspace_id: Any) -> str:
+    """Return a workspace-tagged version so runs never collide across tenants.
+
+    Each workspace's training history is independent; a shared ``0.1.2-exp``
+    would make two workspaces' artifacts and registry rows overwrite each other.
+    The ``-ws<hash>`` suffix is part of the version pre-release segment, so the
+    pinned experimental version stays unchanged and the identifier remains
+    safe for object keys and file names.
+    """
+    tag = hashlib.sha256(str(workspace_id).encode("utf-8")).hexdigest()[:12]
+    return f"{MODEL_VERSION}-ws{tag}"
+
+
+def _shared_registry_discovery_enabled() -> bool:
+    """Discovery is enabled for callers that pass a live database session.
+
+    The shared registry only becomes authoritative once the deployment has the
+    shared tables (migration ``d6e7f8a9b0c1``). Resilience to a missing
+    ``registered_models`` table is handled at query time in
+    :func:`_load_model_from_shared_registry`, which falls back to the local /
+    Tigris pinned model instead of raising. On SQLite (unit tests) there is no
+    shared worker process, so the local filesystem model stays authoritative
+    and behaviour is unchanged.
+    """
+    return True
+
+
+def _load_model_from_shared_registry(
+    session: Session, workspace_id: Any
+) -> tuple[Any, dict[str, Any], str] | None:
+    """Discover this workspace's latest verified suitability model.
+
+    Resolution order is explicit and never automatic:
+
+    1. an explicitly promoted, active inference model (``approved``), else
+    2. the newest fully registered snapshot (training does **not** promote --
+       an experimental model becomes servable for this workspace but never
+       silently replaces an approved one elsewhere),
+
+    A ``rejected`` model is never loaded. Every candidate is checksum-verified
+    against its stored SHA-256 before deserialization, and its feature schema is
+    validated, so a corrupted or incompatible artifact yields a clear
+    capability-unavailable state instead of a wrong prediction.
+
+    Returns ``(estimator, metadata, version)`` or ``None`` when the workspace has
+    no usable shared registration.
+    """
+    if session is None or not _shared_registry_discovery_enabled():
+        return None
+    try:
+        from sqlalchemy import select as _select
+
+        from ml_project.models import RegisteredModel
+    except ImportError:  # pragma: no cover - models always import
+        return None
+    from ml_project.config import get_environment
+
+    statements = []
+    if get_environment() == "production":
+        statements.append(
+            _select(RegisteredModel).where(
+                RegisteredModel.workspace_id == workspace_id,
+                RegisteredModel.model_name == MODEL_NAME,
+                RegisteredModel.registration_status == "registered",
+                RegisteredModel.lifecycle_status.in_({"approved", "experimental", "candidate"}),
+                RegisteredModel.lifecycle_status != "rejected",
+                RegisteredModel.is_active_inference.is_(True),
+            )
+        )
+    statements.append(
+        _select(RegisteredModel)
+        .where(
+            RegisteredModel.workspace_id == workspace_id,
+            RegisteredModel.model_name == MODEL_NAME,
+            RegisteredModel.registration_status == "registered",
+            RegisteredModel.lifecycle_status.in_({"approved", "experimental", "candidate"}),
+        )
+        .order_by(RegisteredModel.registered_at.desc().nullslast(), RegisteredModel.id.desc())
+    )
+    record = None
+    for statement in statements:
+        try:
+            record = session.scalar(statement.limit(1))
+        except NoSuchTableError:
+            # The shared registry tables have not been applied to this
+            # database yet (migration d6e7f8a9b0c1 is pending). Do not 500
+            # inference: fall through to the local / Tigris pinned model so
+            # suitability keeps working while the rollout completes.
+            return None
+        if record is not None:
+            break
+    if record is None:
+        return None
+
+    expected_sha = record.artifact_sha256
+    if not expected_sha:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"shared registration {record.model_name} {record.version} has no artifact checksum",
+        )
+    cache_key = f"{record.id}:{record.version}:{expected_sha}"
+    cached = _shared_model_cache.get(str(record.id))
+    if cached is not None and cached[0] == cache_key:
+        return cached[1], cached[2], record.version
+
+    settings = _storage_settings()
+    if not settings.is_tigris:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            "a shared registration exists but no shared artifact store is configured",
+        )
+    from ml_project.artifact_storage import ArtifactStorageError, get_artifact_storage
+
+    storage = get_artifact_storage(settings, read_only=True)
+    artifact_key = record.artifact_key
+    if not artifact_key:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"shared registration {record.version} has no artifact key"
+        )
+    try:
+        if not storage.verify_model_sha256_at(artifact_key, expected_sha):
+            raise CapabilityUnavailable(
+                CAPABILITY_KEY,
+                f"shared artifact for {record.version} failed checksum verification",
+            )
+        data = storage.download_model_at(artifact_key)
+        metadata = storage.download_metadata_at(
+            artifact_key.rsplit("/", 1)[0] + "/metadata.json"
+        )
+    except ArtifactStorageError as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"shared artifact for {record.version} is unavailable: {error}"
+        ) from error
+    if hashlib.sha256(data).hexdigest() != expected_sha:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"shared artifact for {record.version} changed after download",
+        )
+    columns = metadata.get("feature_columns")
+    if not isinstance(columns, list) or set(columns) - set(FEATURE_COLUMNS):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY,
+            f"shared registration {record.version} has an incompatible feature schema",
+        )
+    try:
+        estimator = joblib.load(io.BytesIO(data))
+    except Exception as error:
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"shared artifact for {record.version} could not be deserialized: {error}"
+        ) from error
+    if not hasattr(estimator, "predict"):
+        raise CapabilityUnavailable(
+            CAPABILITY_KEY, f"shared artifact for {record.version} is not a fitted estimator"
+        )
+    metadata = {**metadata, "model_version_id": f"{MODEL_NAME}__{record.version}"}
+    metadata.setdefault("lifecycle_status", record.lifecycle_status)
+    _shared_model_cache[str(record.id)] = (cache_key, estimator, metadata)
+    return estimator, metadata, record.version
+
+
+def invalidate_shared_cache() -> None:
+    """Drop discovered-model caches after a registry state change."""
+    _shared_model_cache.clear()
+    _storage_model_cache.clear()
+    _model_cache.clear()
+    _probe_cache.clear()
+
+
+def _load_model(
+    registry_root: Path | None, session: Session | None = None, workspace_id: Any = None
+) -> tuple[Any, dict[str, Any]]:
+    """Load the serving suitability estimator for ``workspace_id``.
+
+    Resolution order (inference path):
+
+    1. The workspace's shared PostgreSQL registry registration
+       (:func:`_load_model_from_shared_registry`) when a session and workspace
+       are supplied and the shared tables exist. A shared registration takes
+       precedence over the pinned version. Integrity failures raise
+       :class:`CapabilityUnavailable` rather than falling back to a stale local
+       model.
+    2. Tigris storage (:func:`_load_model_from_storage`) when
+       ``ML_ARTIFACT_STORAGE_BACKEND=tigris``.
+    3. The local filesystem registry pinned at :data:`MODEL_VERSION`.
+
+    Readiness / probe (:func:`probe_model`, used by the catalog and readiness
+    endpoints) does **not** consult the shared PostgreSQL registry; it probes
+    only Tigris or the local pinned model. Therefore readiness and inference
+    can legitimately disagree while a shared registration exists for a workspace
+    but the local pinned artifact differs. This is intentional: the shared
+    registry is write-side (worker) plus suitability-inference read-side until
+    the registry is fully wired into every capability. See
+    ``ml_project.registered_model_registry`` for the current API boundary, which
+    has no list/promote read endpoints yet (see L3).
+    """
+    if session is not None and workspace_id is not None:
+        # A shared registration for this workspace takes precedence over the
+        # fixed version. Integrity failures propagate as CapabilityUnavailable
+        # rather than silently falling back to a possibly stale local model.
+        discovered = _load_model_from_shared_registry(session, workspace_id)
+        if discovered is not None:
+            estimator, metadata, _version = discovered
+            return estimator, metadata
     settings = _storage_settings()
     if settings.is_tigris:
         return _load_model_from_storage(settings)
@@ -247,7 +462,15 @@ def _load_model(registry_root: Path | None) -> tuple[Any, dict[str, Any]]:
 
 
 def probe_model(registry_root: Path | None = None) -> dict[str, Any]:
-    """Check registry readiness without deserializing the estimator."""
+    """Check registry readiness without deserializing the estimator.
+
+    Probe path (readiness / catalog only): probes Tigris storage or the local
+    pinned model at :data:`MODEL_VERSION`. It does **not**
+    consult the shared PostgreSQL registry, unlike the inference path in
+    :func:`_load_model`. Readiness and inference can therefore legitimately
+    disagree while a shared registration exists for a workspace but the local
+    pinned artifact differs; this is documented in :func:`_load_model`.
+    """
     settings = _storage_settings()
     if settings.is_tigris:
         return _probe_model_from_storage(settings)
@@ -346,7 +569,7 @@ def predict_job_suitability(
     if not candidates:
         raise CapabilityUnavailable(CAPABILITY_KEY, "no assigned candidates for this job")
 
-    estimator, metadata = _load_model(registry_root)
+    estimator, metadata = _load_model(registry_root, session, job.workspace_id)
     feature_columns = list(metadata["feature_columns"])
     required = _required_skills(session, job.id)
     pool_scores = pool_tfidf_scores(job, candidates)

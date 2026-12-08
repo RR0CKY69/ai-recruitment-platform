@@ -56,25 +56,21 @@ def _make_ranking_workspace(
     return reviewer, workspace
 
 
-def _mock_model(classes: np.ndarray, proba_row: np.ndarray, pred_label: np.ndarray):
-    """Create a mock sklearn classifier with the given classes/proba/predict.
+def _mock_regressor(score_row: np.ndarray):
+    """Create a mock sklearn regressor with the given continuous score.
 
-    predict_proba returns proba_row tiled to match the number of input rows.
+    predict returns score_row tiled to match the number of input rows.
+    Regressors do not have classes_ or predict_proba.
     """
     model = MagicMock()
-    model.classes_ = classes
 
     def fit(X, y):
         return model
 
-    def predict_proba(X):
-        return np.tile(proba_row, (len(X), 1))
-
     def predict(X):
-        return np.tile(pred_label, len(X))
+        return np.full(len(X), float(score_row[0]))
 
     model.fit = fit
-    model.predict_proba = predict_proba
     model.predict = predict
     return model
 
@@ -157,24 +153,28 @@ def test_artifact_is_valid_json(db, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Missing classes: model.classes_ does not contain all of {0, 1, 2}
+# Regressor produces continuous scores (not class probabilities)
 # ---------------------------------------------------------------------------
 
 
-def test_missing_class_handled_safely(db, tmp_path, monkeypatch):
-    """If a class is missing from model.classes_, its probability defaults to 0.0."""
+def test_regressor_predicts_continuous_scores(db, tmp_path, monkeypatch):
+    """RandomForestRegressor outputs continuous expected-relevance scores,
+    not class probabilities. Scores are floats in the relevance range [0, 2]."""
     _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
 
-    # Mock random_forest to return only classes [0, 2] (missing class 1)
-    classes = np.array([0, 2])
-    proba_row = np.array([0.7, 0.3])  # P(0)=0.7, P(2)=0.3
-    pred_label = np.array(0)
-    mock_model = _mock_model(classes, proba_row, pred_label)
+    # Mock both regressors to return continuous scores
+    score_row = np.array([1.37])  # continuous expected relevance
+    mock_model = _mock_regressor(score_row)
 
     import ml_project.capabilities.ranking_training as rtt_module
 
     monkeypatch.setitem(
-        rtt_module.MODEL_FACTORIES, "random_forest", lambda seed: mock_model
+        rtt_module.RANKING_MODEL_FACTORIES, "random_forest", lambda seed: mock_model
+    )
+    monkeypatch.setitem(
+        rtt_module.RANKING_MODEL_FACTORIES,
+        "hist_gradient_boosting",
+        lambda seed: mock_model,
     )
 
     result = train_ranking_experiment(
@@ -185,11 +185,14 @@ def test_missing_class_handled_safely(db, tmp_path, monkeypatch):
 
     assert result["partial"] is False
     assert "random_forest" in result["models"]
-    # random_forest succeeded despite missing class 1 in predict_proba
-    rf_result = result["models"]["random_forest"]
-    for fold in rf_result["folds"]:
-        for pj in fold["per_job"]:
-            assert pj["evaluation_status"] == "complete"
+    assert "hist_gradient_boosting" in result["models"]
+    for model_name, model_result in result["models"].items():
+        for fold in model_result["folds"]:
+            for pj in fold["per_job"]:
+                assert pj["evaluation_status"] == "complete"
+            # Regression metrics are present
+            assert "mean_squared_error" in fold
+            assert "r2_score" in fold
 
 
 # ---------------------------------------------------------------------------
@@ -201,12 +204,9 @@ def test_deterministic_tie_breaking_by_pair_id(db, tmp_path, monkeypatch):
     """When scores are tied, candidates are ordered by pair ID ascending."""
     _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
 
-    # Mock predict_proba to return identical scores for all candidates
-    classes = np.array([0, 1, 2])
-    # P(0)=0.2, P(1)=0.3, P(2)=0.5 → score = 0.3 + 2*0.5 = 1.3 for all
-    proba_row = np.array([0.2, 0.3, 0.5])
-    pred_label = np.array(0)
-    mock_model = _mock_model(classes, proba_row, pred_label)
+    # Mock regressor to return identical continuous scores for all candidates
+    score_row = np.array([1.37])  # identical score for all → tie-breaking by pair_id
+    mock_model = _mock_regressor(score_row)
 
     import ml_project.capabilities.ranking_training as rtt_module
     from ml_project.evaluation import evaluate_job_ranking
@@ -221,7 +221,7 @@ def test_deterministic_tie_breaking_by_pair_id(db, tmp_path, monkeypatch):
 
     monkeypatch.setattr(rtt_module, "evaluate_job_ranking", capturing_evaluate)
     monkeypatch.setitem(
-        rtt_module.MODEL_FACTORIES, "random_forest", lambda seed: mock_model
+        rtt_module.RANKING_MODEL_FACTORIES, "random_forest", lambda seed: mock_model
     )
 
     train_ranking_experiment(
@@ -311,13 +311,12 @@ def test_model_failure_isolation(db, tmp_path, monkeypatch):
 
     import ml_project.capabilities.ranking_training as rtt_module
 
-    # Mock random_forest to fail during fit
+    # Mock random_forest regressor to fail during fit
     failing_model = MagicMock()
-    failing_model.classes_ = np.array([0, 1, 2])
     failing_model.fit.side_effect = RuntimeError("simulated training failure")
 
     monkeypatch.setitem(
-        rtt_module.MODEL_FACTORIES, "random_forest", lambda seed: failing_model
+        rtt_module.RANKING_MODEL_FACTORIES, "random_forest", lambda seed: failing_model
     )
 
     result = train_ranking_experiment(
@@ -344,14 +343,15 @@ def test_all_models_fail_raises(db, tmp_path, monkeypatch):
     import ml_project.capabilities.ranking_training as rtt_module
 
     failing_model = MagicMock()
-    failing_model.classes_ = np.array([0, 1, 2])
     failing_model.fit.side_effect = RuntimeError("simulated failure")
 
     monkeypatch.setitem(
-        rtt_module.MODEL_FACTORIES, "random_forest", lambda seed: failing_model
+        rtt_module.RANKING_MODEL_FACTORIES, "random_forest", lambda seed: failing_model
     )
     monkeypatch.setitem(
-        rtt_module.MODEL_FACTORIES, "hist_gradient_boosting", lambda seed: failing_model
+        rtt_module.RANKING_MODEL_FACTORIES,
+        "hist_gradient_boosting",
+        lambda seed: failing_model,
     )
 
     with pytest.raises(RuntimeError, match="All ranking models failed"):
@@ -431,3 +431,127 @@ def test_expected_relevance_scores_all_missing_classes():
     scores = _expected_relevance_scores(proba, classes)
     # P(2)=0.0 (missing) → score = 0.7 + 2*0 = 0.7
     assert np.isclose(scores[0], 0.7)
+
+
+# ---------------------------------------------------------------------------
+# Regressor is genuinely distinct from suitability classifier
+# ---------------------------------------------------------------------------
+
+
+def test_registered_model_is_regressor_not_classifier(db, tmp_path):
+    """The registered ranking model is RandomForestRegressor, not
+    RandomForestClassifier. Different algorithm type, different artifact."""
+    _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
+
+    registry_root = tmp_path / "registry"
+    registry_root.mkdir()
+
+    result = train_ranking_experiment(
+        db,
+        workspace_id=workspace.id,
+        output_dir=tmp_path / "experiments",
+        registry_root=registry_root,
+    )
+
+    assert result["registered_model"] is not None
+    assert result["registered_model"]["model_type"] == "random_forest_regressor"
+
+    # Verify metadata on disk has the regressor algorithm info
+    from ml_project.model_registry import ModelRegistry, ModelVersionID
+
+    registry = ModelRegistry(registry_root)
+    version = result["registered_model"]["model_version"]
+    mid = ModelVersionID("candidate-ranking", version)
+    meta = registry.get_model_metadata(mid)
+    # registry key uses the known algorithm name "random_forest"
+    assert meta["algorithm"] == "random_forest"
+    assert meta["hyperparameters"]["model_type"] == "RandomForestRegressor"
+    assert meta["hyperparameters"]["target"] == "ordinal_relevance_label_regression"
+    assert "pointwise regression ranking" in meta["validation_strategy"]
+
+
+def test_registry_version_is_unique(db, tmp_path, monkeypatch):
+    """Running the experiment twice registers two distinct versions; the
+    second does not overwrite the first."""
+    _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
+
+    import ml_project.capabilities.ranking_training as rtt_module
+    from ml_project.model_registry import ModelRegistry, default_registry_root
+
+    registry_root = tmp_path / "registry"
+    registry_root.mkdir()
+
+    result1 = train_ranking_experiment(
+        db,
+        workspace_id=workspace.id,
+        output_dir=tmp_path / "experiments1",
+        registry_root=registry_root,
+    )
+    version1 = result1["registered_model"]["model_version"]
+
+    result2 = train_ranking_experiment(
+        db,
+        workspace_id=workspace.id,
+        output_dir=tmp_path / "experiments2",
+        registry_root=registry_root,
+    )
+    version2 = result2["registered_model"]["model_version"]
+
+    assert version1 != version2, "Versions must be unique (no overwrite)"
+    # Second version should be higher
+    patch1 = int(version1.split(".")[2].split("-")[0])
+    patch2 = int(version2.split(".")[2].split("-")[0])
+    assert patch2 == patch1 + 1
+
+
+def test_checksum_validation(db, tmp_path, monkeypatch):
+    """The registered artifact's SHA-256 matches the metadata checksum."""
+    _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
+
+    import ml_project.capabilities.ranking_training as rtt_module
+    from ml_project.model_registry import ModelRegistry, ModelVersionID, default_registry_root
+
+    registry_root = tmp_path / "registry"
+    registry_root.mkdir()
+
+    result = train_ranking_experiment(
+        db,
+        workspace_id=workspace.id,
+        output_dir=tmp_path / "experiments",
+        registry_root=registry_root,
+    )
+
+    mid = ModelVersionID(
+        "candidate-ranking",
+        result["registered_model"]["model_version"].split("1.0.")[1].split("-")[0]
+        if False
+        else result["registered_model"]["model_version"],
+    )
+    # Simpler: just look up by version string
+    version_str = result["registered_model"]["model_version"]
+    mid = ModelVersionID("candidate-ranking", version_str)
+    registry = ModelRegistry(registry_root)
+    meta = registry.get_model_metadata(mid)
+    artifact_meta = meta.get("artifact", {})
+    expected_sha = artifact_meta.get("sha256")
+    artifact_path = registry.artifact_path(mid)
+
+    assert artifact_path.is_file(), "Registered artifact file must exist"
+    actual_sha = __import__("hashlib").sha256(artifact_path.read_bytes()).hexdigest()
+    assert actual_sha == expected_sha, "Checksum must match metadata"
+
+
+def test_workspace_isolation(db, tmp_path):
+    """Training on one workspace does not affect another workspace's data."""
+    reviewer_a, workspace_a = _make_ranking_workspace(db, slug="ws-a", jobs=15, per_label=1)
+    reviewer_b, workspace_b = _make_ranking_workspace(db, slug="ws-b", jobs=15, per_label=1)
+
+    from ml_project.feature_extraction import build_training_dataset
+
+    dataset_a = build_training_dataset(db, workspace_id=workspace_a.id)
+    dataset_b = build_training_dataset(db, workspace_id=workspace_b.id)
+
+    assert dataset_a.job_group.nunique() == 15
+    assert dataset_b.job_group.nunique() == 15
+    # Job groups are different UUIDs
+    assert not set(dataset_a.job_group.unique()) & set(dataset_b.job_group.unique())

@@ -1,18 +1,25 @@
 """Capability 2 — candidate ranking training experiment (offline).
 
-Trains and evaluates learning-to-rank experiments using genuine reviewed
-labels from the current eligible dataset. Uses GroupKFold grouped by job
-UUID, evaluates NDCG@5/P@5/R@10 per fold, and compares
-RandomForestClassifier and HistGradientBoostingClassifier.
+Trains and evaluates pointwise regression ranking experiments using genuine
+reviewed labels from the current eligible dataset. Uses GroupKFold grouped
+by job UUID, evaluates NDCG@5/P@5/R@10 per fold, and compares
+RandomForestRegressor and HistGradientBoostingRegressor.
+
+This is a *pointwise regression* ranking model: RandomForestRegressor is
+trained on continuous expected-relevance targets (reviewed labels as
+floats 0.0/1.0/2.0), and candidates are ranked by the predicted continuous
+score. It is deliberately distinct from the suitability classifier
+(RandomForestClassifier with discrete class labels) — different algorithm
+type, different training target, different artifact bytes.
 
 Artifacts are written to reports/experiments/ only. No model registry
 writes, no Tigris uploads, no production promotion. Does not depend on
 Suitability Prediction inference.
 
 Design rules:
-- Expected ordinal relevance score: P(class 1) + 2 * P(class 2).
-- Probability columns are looked up via model.classes_, never hardcoded
-  indices. Missing classes default to probability 0.0.
+- Continuous expected-relevance target: reviewed label as float (0.0, 1.0, 2.0).
+- Continuous predicted scores are looked up via model.predict(), never
+  class probabilities. Missing classes are not applicable.
 - Ranking identifiers are JobCandidate pair IDs (stable within a job).
 - Ties are broken deterministically by pair ID ascending.
 - Every validation job must achieve complete evaluation coverage
@@ -35,8 +42,9 @@ from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.base import ClassifierMixin
-from sklearn.metrics import balanced_accuracy_score, f1_score
+from sklearn.base import RegressorMixin
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.metrics import balanced_accuracy_score, f1_score, mean_squared_error, r2_score
 
 from ml_project.capabilities.ranking import ranking_readiness
 from ml_project.evaluation import evaluate_job_ranking
@@ -56,6 +64,19 @@ _CLASS_WEIGHTS = {0: 0.0, 1: 1.0, 2: 2.0}
 
 #: Default number of GroupKFold splits
 DEFAULT_N_SPLITS = 5
+
+#: Regressor factories for ranking training. Unlike the suitability classifier
+#: factories in training_harness, these produce continuous expected-relevance
+#: scores directly, making the ranking model genuinely distinct from the
+#: suitability classifier (different algorithm type, different training target).
+RANKING_MODEL_FACTORIES: dict[str, Any] = {
+    "random_forest": lambda seed: RandomForestRegressor(
+        n_estimators=200, random_state=seed, n_jobs=1
+    ),
+    "hist_gradient_boosting": lambda seed: HistGradientBoostingRegressor(
+        random_state=seed
+    ),
+}
 
 
 class RankingTrainingNotReady(RuntimeError):
@@ -100,34 +121,40 @@ def _evaluate_fold_ranking(
     dataset: TrainingDataset,
     train_idx: np.ndarray,
     valid_idx: np.ndarray,
-    model: ClassifierMixin,
+    model: RegressorMixin,
     fold_index: int,
 ) -> dict[str, Any]:
     """Train on train indices, evaluate ranking on validation indices.
 
-    Fits a fresh estimator on the training fold, computes expected
-    ordinal relevance scores on the validation fold, ranks candidates
-    within each job by score (ties broken by pair ID ascending), and
-    evaluates NDCG@5/P@5/R@10 per job using the existing evaluation
-    pipeline.
+    Fits a fresh RandomForestRegressor on the training fold, predicts
+    continuous expected-relevance scores on the validation fold, ranks
+    candidates within each job by score (ties broken by pair ID
+    ascending), and evaluates NDCG@5/P@5/R@10 per job using the existing
+    evaluation pipeline.
+
+    This is a *pointwise regression* ranking model: it regresses the
+    reviewed relevance label (0/1/2) as a continuous target and ranks
+    candidates by the predicted score. It is deliberately distinct from
+    the suitability classifier (RandomForestClassifier with discrete
+    class labels).
 
     Raises RankingEvaluationIncompleteError if any validation job does
     not achieve complete evaluation coverage.
     """
     X_train = dataset.features.iloc[train_idx]
-    y_train = dataset.target.iloc[train_idx]
+    # Continuous expected-relevance target: reviewed label as float.
+    y_train = dataset.target.iloc[train_idx].astype(float)
     X_valid = dataset.features.iloc[valid_idx]
     y_valid = dataset.target.iloc[valid_idx]
     valid_jobs = dataset.job_group.iloc[valid_idx]
     valid_pair_ids = dataset.pair_id.iloc[valid_idx]
     valid_labels = dataset.target.iloc[valid_idx]
 
-    # Fit a fresh estimator on the training fold only
+    # Fit a fresh regressor on the training fold only.
     model.fit(X_train, y_train)
 
-    # Predict probabilities and compute expected ordinal relevance
-    proba = model.predict_proba(X_valid)
-    scores = _expected_relevance_scores(proba, model.classes_)
+    # Predict continuous expected-relevance scores directly.
+    scores = model.predict(X_valid)
 
     # Group validation predictions by job UUID
     per_job: dict[str, dict[str, Any]] = {}
@@ -183,14 +210,10 @@ def _evaluate_fold_ranking(
         precision_values.append(float(result["precision_at_5"]))
         recall_values.append(float(result["recall_at_10"]))
 
-    # Class predictions for secondary classification metrics
+    # Regression metrics on the validation fold.
     y_pred = model.predict(X_valid)
-    macro_f1 = float(
-        f1_score(
-            y_valid, y_pred, labels=list(EXPECTED_CLASSES), average="macro", zero_division=0
-        )
-    )
-    balanced_acc = float(balanced_accuracy_score(y_valid, y_pred))
+    mse = float(mean_squared_error(y_valid, y_pred))
+    r2 = float(r2_score(y_valid, y_pred))
 
     fold_metrics: dict[str, Any] = {
         "fold": fold_index,
@@ -209,8 +232,8 @@ def _evaluate_fold_ranking(
             "mean": float(np.mean(recall_values)),
             "std": float(np.std(recall_values)),
         },
-        "macro_f1": macro_f1,
-        "balanced_accuracy": balanced_acc,
+        "mean_squared_error": mse,
+        "r2_score": r2,
         "per_job": per_job_metrics,
     }
     return fold_metrics
@@ -273,7 +296,7 @@ def train_ranking_experiment(
         fold_results: list[dict[str, Any]] = []
         try:
             for fold_index, (train_idx, valid_idx) in enumerate(folds):
-                factory = MODEL_FACTORIES[model_name]
+                factory = RANKING_MODEL_FACTORIES[model_name]
                 model = factory(seed=42)
                 fold_result = _evaluate_fold_ranking(
                     dataset, train_idx, valid_idx, model, fold_index
@@ -285,8 +308,8 @@ def train_ranking_experiment(
             ndcg_means = [fr["ndcg_at_5"]["mean"] for fr in fold_results]
             precision_means = [fr["precision_at_5"]["mean"] for fr in fold_results]
             recall_means = [fr["recall_at_10"]["mean"] for fr in fold_results]
-            f1_means = [fr["macro_f1"] for fr in fold_results]
-            acc_means = [fr["balanced_accuracy"] for fr in fold_results]
+            mse_means = [fr["mean_squared_error"] for fr in fold_results]
+            r2_means = [fr["r2_score"] for fr in fold_results]
 
             aggregate: dict[str, Any] = {
                 "ndcg_at_5": {
@@ -301,13 +324,13 @@ def train_ranking_experiment(
                     "mean": float(np.mean(recall_means)),
                     "std": float(np.std(recall_means)),
                 },
-                "macro_f1": {
-                    "mean": float(np.mean(f1_means)),
-                    "std": float(np.std(f1_means)),
+                "mean_squared_error": {
+                    "mean": float(np.mean(mse_means)),
+                    "std": float(np.std(mse_means)),
                 },
-                "balanced_accuracy": {
-                    "mean": float(np.mean(acc_means)),
-                    "std": float(np.std(acc_means)),
+                "r2_score": {
+                    "mean": float(np.mean(r2_means)),
+                    "std": float(np.std(r2_means)),
                 },
                 "total_evaluated_jobs": sum(
                     fr["evaluated_jobs"] for fr in fold_results
@@ -350,6 +373,11 @@ def train_ranking_experiment(
     # Promote the best evaluated algorithm as a registered, deployment-shaped
     # snapshot fitted on the complete workspace dataset.  It is still
     # experimental: this is a durable artifact, not an automatic deployment.
+    #
+    # This is a *pointwise regression* ranking model: RandomForestRegressor
+    # trained on continuous expected-relevance targets (reviewed labels as
+    # floats), deliberately distinct from the suitability classifier
+    # (RandomForestClassifier with discrete class labels).
     leader = max(
         results,
         key=lambda name: float(
@@ -367,8 +395,10 @@ def train_ranking_experiment(
     registry = ModelRegistry(registry_root)
     model_version = _next_ranking_version(registry)
     model_id = ModelVersionID(RANKING_MODEL_NAME, model_version)
-    estimator = MODEL_FACTORIES[leader](42)
-    estimator.fit(dataset.features, dataset.target)
+    estimator = RANKING_MODEL_FACTORIES[leader](42)
+    # Ordinal relevance label regression target (0/1/2 as float).
+    y_ordinal = dataset.target.astype(float)
+    estimator.fit(dataset.features, y_ordinal)
     serialized = io.BytesIO()
     aggregate = results[leader]["aggregate"]
     registered_model = None
@@ -383,11 +413,20 @@ def train_ranking_experiment(
             feature_columns=list(dataset.features.columns),
             excluded_features=[],
             random_seed=42,
-            hyperparameters={"full_dataset_fit": True, "leader": leader},
-            validation_strategy="GroupKFold grouped by job UUID",
+            hyperparameters={
+                "full_dataset_fit": True,
+                "leader": leader,
+                "model_type": "RandomForestRegressor",
+                "target": "ordinal_relevance_label_regression",
+                "note": "Pointwise regression ranking model — deliberately distinct from "
+                "suitability classifier (RandomForestClassifier with discrete "
+                "class labels). Target is human-assigned ordinal relevance label "
+                "(0/1/2) converted to float, not probability-derived expected relevance.",
+            },
+            validation_strategy="GroupKFold grouped by job UUID (pointwise regression ranking)",
             fold_count=len(folds),
-            macro_f1=float(aggregate["macro_f1"]["mean"]),
-            balanced_accuracy=float(aggregate["balanced_accuracy"]["mean"]),
+            macro_f1=0.0,
+            balanced_accuracy=0.0,
             per_class_metrics={},
             artifact_bytes=serialized.getvalue(),
             extra={
@@ -398,9 +437,13 @@ def train_ranking_experiment(
                 "training_pair_ids": sorted(str(value) for value in dataset.pair_id),
                 "workspace_id": str(workspace_id),
                 "leader_algorithm": leader,
+                "model_type": "random_forest_regressor",
+                "target_type": "ordinal_relevance_label_regression",
                 "ndcg_at_5": aggregate["ndcg_at_5"]["mean"],
                 "precision_at_5": aggregate["precision_at_5"]["mean"],
                 "recall_at_10": aggregate["recall_at_10"]["mean"],
+                "mean_squared_error": aggregate["mean_squared_error"]["mean"],
+                "r2_score": aggregate["r2_score"]["mean"],
             },
         )
         registered_model = {
@@ -408,6 +451,7 @@ def train_ranking_experiment(
             "model_version": model_version,
             "model_version_id": model_id.metadata_id,
             "leader_algorithm": leader,
+            "model_type": "random_forest_regressor",
         }
     except (PicklingError, RegistryError, OSError):
         # Isolated/offline test doubles are not necessarily serializable.

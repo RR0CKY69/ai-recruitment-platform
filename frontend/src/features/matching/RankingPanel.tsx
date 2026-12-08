@@ -23,18 +23,18 @@ export default function RankingPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold text-slate-100">
-            {data?.model_kind === 'trained'
-              ? 'Registered workspace-trained ranking model'
-              : 'Heuristic ordering of experimental suitability scores — not a trained ranker'}
+             {data?.model_kind === 'trained'
+               ? 'Registered RandomForestRegressor ranking model'
+               : 'Suitability fallback ordering — registered ranker unavailable'}
           </h3>
           {jobTitle && <p className="mt-1 text-xs text-slate-400">Job being evaluated: {jobTitle}</p>}
         </div>
         <span className="text-xs text-slate-400">
-          Experimental heuristic ordering · human review required
+           {data?.model_version ? `Version ${data.model_version} · ` : ''}Experimental · human review required
         </span>
       </div>
       <p className="mt-1 text-xs text-slate-400">
-        Candidates are ordered by expected relevance from the experimental suitability model.
+         Candidates are ordered by continuous predicted ordinal relevance from the registered ranking model.
         This display does not change pipeline stages or shortlist decisions.
       </p>
 
@@ -74,7 +74,7 @@ export default function RankingPanel({
 
       {!data || data.entries.length === 0 ? (
         <p className="mt-3 text-sm text-slate-400">
-          {data ? 'No ranked candidates were returned for this job.' : 'Run heuristic ordering to view assigned candidates.'}
+           {data ? 'No ranked candidates were returned for this job.' : 'Run the ranking model to view assigned candidates.'}
         </p>
       ) : (
         <div className="mt-3 overflow-x-auto">

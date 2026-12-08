@@ -8,9 +8,16 @@ export interface ModelExperimentMetric {
 
 export interface ModelExperimentAlgorithm {
   name: string
+  version?: string
+  ndcg_at_3?: number
   ndcg_at_5?: number
+  precision_at_1?: number
+  precision_at_3?: number
   precision_at_5?: number
+  recall_at_5?: number
   recall_at_10?: number
+  mean_squared_error?: number
+  r2_score?: number
   macro_f1?: number
   balanced_accuracy?: number
   evaluation_coverage?: number
@@ -44,6 +51,9 @@ export interface ModelExperiment {
   notes?: string[]
   experiment_leader?: string
   leader_is_production_approved?: boolean
+  artifact?: { sha256: string; storage: string }
+  oof_metrics?: Record<string, number>
+  stability?: { mean_adjusted_rand_index?: number }
 }
 
 export interface ModelExperimentsResponse {
@@ -53,6 +63,24 @@ export interface ModelExperimentsResponse {
   workspace_name: string
   artifact_availability: string
   experiments: ModelExperiment[]
+  dataset_snapshot?: {
+    reviewed_pairs: number
+    job_groups: number
+    label_counts: Record<string, number>
+    fingerprint: string
+    interpretation: string
+  }
+  comparison?: Array<{
+    name: string
+    ndcg_at_3: number
+    ndcg_at_5: number
+    precision_at_1: number
+    precision_at_3: number
+    precision_at_5: number
+    recall_at_5: number
+    recall_at_10: number
+  }>
+  comparison_note?: string
 }
 
 export async function fetchModelExperiments(workspaceId: string): Promise<ModelExperimentsResponse> {
@@ -161,6 +189,62 @@ export async function clearTrainingHistory(
 
 export async function fetchTrainingReadiness(workspaceId: string): Promise<TrainingReadinessResponse> {
   const { data } = await apiClient.get<TrainingReadinessResponse>('/training/readiness', {
+    params: { workspace_id: workspaceId },
+  })
+  return data
+}export type TrainingHealthStatus = 'healthy' | 'degraded' | 'unavailable'
+
+export interface TrainingWorkerHealth {
+  worker_id: string
+  deployment_id: string | null
+  region: string
+  topic: string
+  consumer_group: string
+  status: string
+  configured: boolean
+  healthy: boolean
+  heartbeat_age_seconds: number | null
+  last_poll_success_age_seconds: number | null
+  last_message_received_at: string | null
+  last_claim_at: string | null
+  last_job_completed_at: string | null
+  poll_error_count: number
+  last_error_type: string | null
+  queue_configuration_matches: boolean | null
+}
+
+export interface TrainingHealth {
+  status: TrainingHealthStatus
+  reasons: string[]
+  checked_at: string
+  durable_training_enabled: boolean
+  worker_stale_after_seconds: number
+  workers: TrainingWorkerHealth[]
+  any_worker_healthy: boolean
+  outbox: {
+    pending_count: number
+    oldest_pending_age_seconds: number | null
+    failed_count: number
+  }
+  queued_jobs: {
+    queued_over_sla: number
+    running_lease_expired: number
+    failed_retry_exhausted: number
+    oldest_queued_age_seconds: number | null
+    sla_seconds: number
+  }
+  registry: {
+    registered_models: number
+    pending_registrations: number
+    failed_registrations: number
+    active_inference_models: number
+    artifact_verification: string
+  }
+  queue_configuration: { topic: string; consumer_group: string; region: string }
+}
+
+export async function fetchTrainingHealth(workspaceId: string): Promise<TrainingHealth> {
+  const { data } = await apiClient.get<TrainingHealth>('/training/health', {
     params: { workspace_id: workspaceId },
   })
   return data

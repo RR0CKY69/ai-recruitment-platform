@@ -8,20 +8,24 @@ asynchronously and durably records the result.
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from ml_project.api.dependencies import (
+    bearer_scheme,
     get_api_session,
     get_current_user,
     require_workspace_membership,
 )
 from ml_project.api.schemas import (
     ModelTrainingReadinessResponse,
+    TrainingHealthResponse,
     TrainingHistoryArchiveRequest,
     TrainingHistoryArchiveResponse,
     TrainingJobListResponse,
@@ -41,7 +45,7 @@ from ml_project.capabilities.retraining import (
 from ml_project.config import is_durable_training_available
 from ml_project.feature_extraction import build_training_dataset
 from ml_project.model_registry import default_registry_root
-from ml_project.models import Candidate, Job, JobCandidate, TrainingJob
+from ml_project.models import Candidate, Job, JobCandidate, TrainingJob, WorkspaceMember
 from ml_project.training import outbox
 from ml_project.training.repository import (
     MODEL_TYPE_RANKING,
@@ -330,13 +334,34 @@ def submit_training_job(
             ),
         )
 
+    if not readiness.dataset_fingerprint:
+        # Defense in depth: a job that passes the readiness gate must always
+        # carry a dataset fingerprint, otherwise duplicate-training detection
+        # and the worker's unchanged-dataset check are weakened.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "capability": "training",
+                "model_type": payload.model_type,
+                "can_train_now": False,
+                "blockers": [
+                    *(readiness.blockers or []),
+                    "dataset fingerprint could not be computed",
+                ],
+                "reason": (
+                    "Could not compute a dataset fingerprint for this workspace. "
+                    "Training cannot be submitted safely without one."
+                ),
+            },
+        )
+
     idempotency_key = f"training:{payload.workspace_id}:{payload.model_type}:{uuid.uuid4()}"
     job, _entry = create_training_job_and_outbox(
         session,
         workspace_id=payload.workspace_id,
         requested_by_id=user.id,
         model_type=payload.model_type,
-        dataset_fingerprint=readiness.dataset_fingerprint or "",
+        dataset_fingerprint=readiness.dataset_fingerprint,
         training_config={"model_type": payload.model_type},
         idempotency_key=idempotency_key,
     )
@@ -388,12 +413,15 @@ def submit_all_eligible_models(
             model_type,
         ) is not None:
             continue
+        if not readiness.dataset_fingerprint:
+            # Defense in depth: never submit a job without a dataset fingerprint.
+            continue
         job, entry = create_training_job_and_outbox(
             session,
             workspace_id=payload.workspace_id,
             requested_by_id=user.id,
             model_type=model_type,
-            dataset_fingerprint=readiness.dataset_fingerprint or "",
+            dataset_fingerprint=readiness.dataset_fingerprint,
             training_config={"model_type": model_type},
             idempotency_key=f"training:{payload.workspace_id}:{model_type}:{uuid.uuid4()}",
         )
@@ -603,3 +631,64 @@ def get_training_readiness(
         durable_training_available=durable,
         models=models,
     )
+
+
+@router.get("/health", response_model=TrainingHealthResponse)
+def get_training_health(
+    session: Annotated[Session, Depends(get_api_session)],
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)] = None,
+    x_health_token: Annotated[str | None, Header()] = None,
+    workspace_id: Annotated[uuid.UUID | None, Query()] = None,
+    verify_artifacts: Annotated[bool, Query()] = False,
+) -> TrainingHealthResponse:
+    """Return protected, non-secret operational health for durable training.
+
+    Authorization: an operator presenting ``X-Health-Token`` equal to
+    ``ML_TRAINING_HEALTH_TOKEN`` (for external uptime monitoring, which cannot
+    hold a user session), **or** a signed-in user who is an ADMIN of at least
+    one workspace. If the operator token is configured, an invalid value is
+    rejected. When ``workspace_id`` is given, the caller must also be a member
+    of that workspace.
+
+    A worker is never reported healthy merely because it is configured or
+    because it *attempted* a poll -- it must have polled successfully within
+    ``worker_stale_after_seconds``.
+
+    No credentials, tokens, database URLs, queue payloads or candidate data are
+    returned. ``verify_artifacts=true`` additionally checks registered Tigris
+    artifacts (reported, never repaired).
+    """
+    from ml_project.training.health import training_health_report
+
+    operator_token = os.getenv("ML_TRAINING_HEALTH_TOKEN")
+    is_operator = bool(operator_token) and x_health_token == operator_token
+    user = None
+    if not is_operator:
+        if x_health_token is not None and operator_token:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid operational health token.",
+            )
+        if credentials is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or expired access token.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        user = get_current_user(credentials, session)
+        is_admin = session.scalar(
+            select(WorkspaceMember.id).where(
+                WorkspaceMember.user_id == user.id,
+                WorkspaceMember.role == "ADMIN",
+            )
+        )
+        if is_admin is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Workspace administrator or operator access is required.",
+            )
+    if workspace_id is not None and user is not None:
+        require_workspace_membership(session, user, workspace_id)
+
+    report = training_health_report(session, verify_artifacts=verify_artifacts)
+    return TrainingHealthResponse(**report)

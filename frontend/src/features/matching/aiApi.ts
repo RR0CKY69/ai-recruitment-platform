@@ -191,6 +191,10 @@ export interface RankingResponse {
   state: 'experimental'
   model_kind: 'heuristic' | 'trained'
   basis: string
+  model_version_id?: string | null
+  model_version?: string | null
+  dataset_fingerprint?: string | null
+  artifact_sha256?: string | null
   readiness: RankingReadiness
   limitations: string[]
   entries: RankingEntry[]

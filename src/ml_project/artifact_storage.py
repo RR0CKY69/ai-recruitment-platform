@@ -80,6 +80,23 @@ class ArtifactLocation:
     metadata_key: str
 
 
+def registered_artifact_location(
+    workspace_id: str,
+    model_name: str,
+    version: str,
+) -> ArtifactLocation:
+    """Return immutable, workspace- and model-namespaced registry object keys."""
+    scope = validate_version(workspace_id)
+    name = validate_version(model_name)
+    safe_version = validate_version(version)
+    prefix = f"{ARTIFACT_OBJECT_PREFIX}/registry/{scope}/{name}/{safe_version}"
+    return ArtifactLocation(
+        version=safe_version,
+        model_key=f"{prefix}/model.joblib",
+        metadata_key=f"{prefix}/metadata.json",
+    )
+
+
 class ArtifactStorage(ABC):
     """Abstract artifact store: upload/download/verify/list model artifacts."""
 
@@ -122,6 +139,25 @@ class ArtifactStorage(ABC):
     @abstractmethod
     def delete_object(self, key: str) -> None:
         """Delete one object (used to roll back failed/partial uploads)."""
+
+    @abstractmethod
+    def object_exists(self, key: str) -> bool:
+        """True if the object at ``key`` exists, without downloading it."""
+
+    def upload_model_at(self, key: str, data: bytes) -> str:
+        raise NotImplementedError
+
+    def download_model_at(self, key: str) -> bytes:
+        raise NotImplementedError
+
+    def upload_metadata_at(self, key: str, metadata: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def download_metadata_at(self, key: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def verify_model_sha256_at(self, key: str, expected_sha: str) -> bool:
+        return hashlib.sha256(self.download_model_at(key)).hexdigest() == expected_sha
 
 
 # ---------------------------------------------------------------------------
@@ -203,29 +239,37 @@ class LocalArtifactStorage(ArtifactStorage):
 
     def upload_model(self, version: str, data: bytes) -> str:
         location = self.location_for(version)
-        path = Path(location.model_key)
+        return self.upload_model_at(location.model_key, data)
+
+    def upload_model_at(self, key: str, data: bytes) -> str:
+        path = self.root / key
         self._write_create_only(
             path,
             data,
-            f"Model version already exists: {version}",
+            f"Model artifact already exists: {key}",
         )
         return hashlib.sha256(data).hexdigest()
 
     def download_model(self, version: str) -> bytes:
         return self._read_bytes(self.location_for(version).model_key)
 
+    def download_model_at(self, key: str) -> bytes:
+        return self._read_bytes(str(self.root / key))
+
     def upload_metadata(self, version: str, metadata: dict[str, Any]) -> None:
         location = self.location_for(version)
-        path = Path(location.metadata_key)
+        self.upload_metadata_at(location.metadata_key, metadata)
+
+    def upload_metadata_at(self, key: str, metadata: dict[str, Any]) -> None:
+        path = self.root / key
         data = json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8")
-        self._write_create_only(
-            path,
-            data,
-            f"Metadata already exists for version: {version}",
-        )
+        self._write_create_only(path, data, f"Metadata already exists: {key}")
 
     def download_metadata(self, version: str) -> dict[str, Any]:
         return json.loads(self._read_bytes(self.location_for(version).metadata_key))
+
+    def download_metadata_at(self, key: str) -> dict[str, Any]:
+        return json.loads(self._read_bytes(str(self.root / key)))
 
     def verify_model_sha256(self, version: str, expected_sha: str) -> bool:
         data = self.download_model(version)
@@ -248,6 +292,9 @@ class LocalArtifactStorage(ArtifactStorage):
         path = Path(key)
         if path.is_file():
             path.unlink()
+
+    def object_exists(self, key: str) -> bool:
+        return Path(key).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +481,33 @@ class TigrisArtifactStorage(ArtifactStorage):
 
         return actual
 
+    def upload_model_at(self, key: str, data: bytes) -> str:
+        if self._read_only:
+            raise ArtifactStorageError("A read-only Tigris client cannot upload objects.")
+        if not self._write_key or not self._write_secret:
+            raise ArtifactStorageError(
+                "Tigris ReadWrite credentials are required to upload artifacts."
+            )
+        try:
+            self._client(write=True).put_object(
+                Bucket=self.bucket,
+                Key=key,
+                Body=data,
+                IfNoneMatch="*",
+            )
+            response = self._client(write=True).get_object(Bucket=self.bucket, Key=key)
+            actual = hashlib.sha256(data).hexdigest()
+            stored = hashlib.sha256(response["Body"].read()).hexdigest()
+        except self._ClientError as error:
+            code = self._error_code(error)
+            http = self._status_code(error)
+            if code in {"12", "PreconditionFailed"} or http == 412:
+                raise ArtifactStorageError(f"Model artifact already exists: {key}") from error
+            raise ArtifactStorageError("Tigris registry artifact upload failed.") from error
+        if stored != actual:
+            raise ArtifactStorageError("Tigris registry artifact checksum verification failed.")
+        return actual
+
     def download_model(self, version: str) -> bytes:
         location = self.location_for(version)
         try:
@@ -448,6 +522,19 @@ class TigrisArtifactStorage(ArtifactStorage):
             raise ArtifactStorageError(
                 f"Tigris unavailable while downloading {version}: {error}"
             ) from error
+        return response["Body"].read()
+
+    def download_model_at(self, key: str) -> bytes:
+        try:
+            response = self._client(write=False).get_object(
+                Bucket=self.bucket, Key=key
+            )
+        except self._ClientError as error:
+            code = self._error_code(error)
+            http = self._status_code(error)
+            if code in {"404", "NoSuchKey"} or http == 404:
+                raise ArtifactStorageError(f"Model artifact not found: {key}") from error
+            raise ArtifactStorageError("Tigris registry artifact download failed.") from error
         return response["Body"].read()
 
     def upload_metadata(self, version: str, metadata: dict[str, Any]) -> None:
@@ -479,6 +566,25 @@ class TigrisArtifactStorage(ArtifactStorage):
                 f"Failed to upload metadata for {version}: {error}"
             ) from error
 
+    def upload_metadata_at(self, key: str, metadata: dict[str, Any]) -> None:
+        if self._read_only:
+            raise ArtifactStorageError("A read-only Tigris client cannot upload objects.")
+        if not self._write_key or not self._write_secret:
+            raise ArtifactStorageError(
+                "Tigris ReadWrite credentials are required to upload metadata."
+            )
+        body = json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8")
+        try:
+            self._client(write=True).put_object(
+                Bucket=self.bucket, Key=key, Body=body, IfNoneMatch="*"
+            )
+        except self._ClientError as error:
+            code = self._error_code(error)
+            http = self._status_code(error)
+            if code in {"12", "PreconditionFailed"} or http == 412:
+                raise ArtifactStorageError(f"Metadata already exists: {key}") from error
+            raise ArtifactStorageError("Tigris registry metadata upload failed.") from error
+
     def download_metadata(self, version: str) -> dict[str, Any]:
         location = self.location_for(version)
         try:
@@ -493,6 +599,19 @@ class TigrisArtifactStorage(ArtifactStorage):
             raise ArtifactStorageError(
                 f"Tigris unavailable while downloading metadata for {version}: {error}"
             ) from error
+        return json.loads(response["Body"].read().decode("utf-8"))
+
+    def download_metadata_at(self, key: str) -> dict[str, Any]:
+        try:
+            response = self._client(write=False).get_object(
+                Bucket=self.bucket, Key=key
+            )
+        except self._ClientError as error:
+            code = self._error_code(error)
+            http = self._status_code(error)
+            if code in {"404", "NoSuchKey"} or http == 404:
+                raise ArtifactStorageError(f"Metadata not found: {key}") from error
+            raise ArtifactStorageError("Tigris registry metadata download failed.") from error
         return json.loads(response["Body"].read().decode("utf-8"))
 
     def verify_model_sha256(self, version: str, expected_sha: str) -> bool:
@@ -543,6 +662,9 @@ class TigrisArtifactStorage(ArtifactStorage):
             self._client(write=True).delete_object(Bucket=self.bucket, Key=key)
         except (self._ClientError, self._BotoCoreError) as error:
             raise ArtifactStorageError(f"Failed to delete {key}: {error}") from error
+
+    def object_exists(self, key: str) -> bool:
+        return self._object_exists(key, read_only=True)
 
 
 def get_artifact_storage(

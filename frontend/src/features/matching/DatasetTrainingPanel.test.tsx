@@ -7,6 +7,38 @@ import type { ReactElement } from 'react'
 import DatasetTrainingPanel from './DatasetTrainingPanel'
 import type { DatasetAvailability } from './aiApi'
 
+function healthFixture() {
+  return {
+    status: 'healthy',
+    reasons: [],
+    checked_at: new Date().toISOString(),
+    durable_training_enabled: true,
+    worker_stale_after_seconds: 120,
+    workers: [],
+    any_worker_healthy: true,
+    outbox: { pending_count: 0, oldest_pending_age_seconds: null, failed_count: 0 },
+    queued_jobs: {
+      queued_over_sla: 0,
+      running_lease_expired: 0,
+      failed_retry_exhausted: 0,
+      oldest_queued_age_seconds: null,
+      sla_seconds: 300,
+    },
+    registry: {
+      registered_models: 0,
+      pending_registrations: 0,
+      failed_registrations: 0,
+      active_inference_models: 0,
+      artifact_verification: 'not_checked',
+    },
+    queue_configuration: {
+      topic: 'training-jobs',
+      consumer_group: 'ml-training-worker',
+      region: 'iad1',
+    },
+  }
+}
+
 vi.mock('../ml-models/api', () => ({
   clearTrainingHistory: vi.fn(),
   fetchTrainingHistory: vi.fn().mockResolvedValue([]),
@@ -17,6 +49,7 @@ vi.mock('../ml-models/api', () => ({
     models: [],
   }),
   submitAllEligibleModels: vi.fn(),
+  fetchTrainingHealth: vi.fn().mockResolvedValue(healthFixture()),
 }))
 
 function renderPanel(element: ReactElement) {

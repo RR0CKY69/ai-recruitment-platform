@@ -13,6 +13,8 @@ real committed transactions to exercise:
 
 from __future__ import annotations
 
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
@@ -471,7 +473,7 @@ def test_completed_job_is_not_requeued(training_workspace):
 
 
 def test_heartbeat_thread_keeps_lease_alive_during_long_training(
-    postgres_concurrency_client, monkeypatch
+    postgres_concurrency_client, monkeypatch, tmp_path
 ):
     """The real heartbeat thread renews the lease while training blocks.
 
@@ -484,6 +486,18 @@ def test_heartbeat_thread_keeps_lease_alive_during_long_training(
     import ml_project.training.worker as worker_module
     from ml_project.training.worker import process_message
 
+    # The worker now mirrors every completed model into the shared registry,
+    # which requires a real local artifact. Redirect the registry at a temp
+    # directory and have the fake trainer write one (as the real trainers do).
+    registry_root = tmp_path / "registry"
+    (registry_root / "artifacts").mkdir(parents=True)
+    (registry_root / "metadata").mkdir(parents=True)
+    monkeypatch.setenv("ML_MODEL_REGISTRY_DIR", str(registry_root))
+    monkeypatch.setattr(worker_module, "default_registry_root", lambda: registry_root)
+    monkeypatch.setattr(
+        "ml_project.capabilities.retraining.suitability.MODEL_VERSION", "0.9.9-exp"
+    )
+
     _, factory = postgres_concurrency_client
     workspace_id = None
     try:
@@ -494,6 +508,26 @@ def test_heartbeat_thread_keeps_lease_alive_during_long_training(
         # Make the lease short and the heartbeat fast so the race is real.
         monkeypatch.setattr(worker_module, "LEASE_HEARTBEAT_INTERVAL_SECONDS", 0.2)
         short_lease = 2
+
+        def _write_fake_registration(version: str) -> None:
+            artifact = b"fake-model-bytes"
+            sha = hashlib.sha256(artifact).hexdigest()
+            (registry_root / "artifacts" / f"suitability-rf__{version}.joblib").write_bytes(
+                artifact
+            )
+            (registry_root / "metadata" / f"suitability-rf__{version}.json").write_text(
+                json.dumps(
+                    {
+                        "model_name": "suitability-rf",
+                        "version": version,
+                        "artifact": {"sha256": sha},
+                        "feature_columns": ["skill_coverage_percent"],
+                        "algorithm": "random_forest",
+                        "dataset_fingerprint": "fp",
+                        "metrics": {"macro_f1": 1.0},
+                    }
+                )
+            )
 
         observed = {}
         recovered_during_training = []
@@ -513,12 +547,13 @@ def test_heartbeat_thread_keeps_lease_alive_during_long_training(
                         recovered_during_training.extend(j.id for j in stolen)
                 _time.sleep(0.25)
             observed["heartbeat_seen"] = _job_heartbeat_moves(factory, job.id)
+            _write_fake_registration("0.9.9-exp")
             return worker_module.TrainingResult(
                 model_type="suitability",
                 dataset_fingerprint="fp",
-                metrics={"macro_final": 1.0},
+                metrics={"macro_f1": 1.0},
                 artifact_reference="suitability/versions/x/model.joblib",
-                model_version_id="x",
+                model_version_id="0.9.9-exp",
             )
 
         monkeypatch.setattr(worker_module, "run_training", slow_training)

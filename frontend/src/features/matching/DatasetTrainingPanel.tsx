@@ -2,9 +2,11 @@ import type { DatasetAvailability } from './aiApi'
 import {
   clearTrainingHistory,
   submitAllEligibleModels,
+  fetchTrainingHealth,
   fetchTrainingHistory,
   fetchTrainingJob,
   fetchTrainingReadiness,
+  type TrainingHealth,
   type TrainingJob,
   type TrainingJobStatus,
 } from '../ml-models/api'
@@ -77,6 +79,31 @@ interface TrainingNotification {
   message: string
 }
 
+/** Human-readable queue-vs-execution phrasing for a job's lifecycle. */
+function progressDetail(job: TrainingJobEntry): string | null {
+  switch (job.status) {
+    case 'queued':
+      return 'Waiting for the training worker to claim this job (queued — not yet training).'
+    case 'running':
+      return 'The worker has claimed this job and is training now.'
+    case 'cancelled':
+      return 'This attempt was archived or cancelled before completion; no model was produced.'
+    case 'failed':
+      return job.error_details
+        ? `Training failed: ${job.error_details}`
+        : 'Training failed. Retries were exhausted without a readable error.'
+    default:
+      return null
+  }
+}
+
+function formatAge(seconds: number | null | undefined): string {
+  if (seconds == null) return 'unknown'
+  if (seconds < 60) return `${seconds}s ago`
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`
+  return `${Math.floor(seconds / 3600)}h ago`
+}
+
 export default function DatasetTrainingPanel({
   dataset,
   historyRefreshToken = 0,
@@ -102,6 +129,15 @@ export default function DatasetTrainingPanel({
     queryFn: () => fetchTrainingReadiness(dataset.workspace_id),
     enabled: !!dataset.workspace_id,
   })
+  // Real backend operational health (never inferred from the UI).
+  const healthQuery = useQuery({
+    queryKey: ['training-health', dataset.workspace_id],
+    queryFn: () => fetchTrainingHealth(dataset.workspace_id),
+    enabled: !!dataset.workspace_id,
+    refetchInterval: 30_000,
+    retry: 1,
+  })
+  const health: TrainingHealth | null = healthQuery.data ?? null
   const backendCanTrain =
     readinessQuery.data?.models.some((model) => model.can_train_now) === true
 
@@ -109,6 +145,8 @@ export default function DatasetTrainingPanel({
   const [submitting, setSubmitting] = useState(false)
   const [clearing, setClearing] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [pollWarning, setPollWarning] = useState<string | null>(null)
   const [notifications, setNotifications] = useState<TrainingNotification[]>([])
 
   const notify = useCallback((notification: Omit<TrainingNotification, 'id'>) => {
@@ -165,8 +203,13 @@ export default function DatasetTrainingPanel({
       // Ignore a response that arrived after the workspace changed.
       if (activeWorkspaceRef.current !== ws) return
       applyJobs(jobs)
-    } catch {
-      // History is best-effort; keep previously observed jobs.
+      setHistoryError(null)
+    } catch (error: unknown) {
+      // History is best-effort; keep previously observed jobs but make the
+      // failure visible so the user knows the list may be stale.
+      if (activeWorkspaceRef.current === ws) {
+        setHistoryError(getApiErrorMessage(error, 'Training history could not be loaded.'))
+      }
     }
   }, [applyJobs])
 
@@ -222,6 +265,7 @@ export default function DatasetTrainingPanel({
           })
           if (isTerminal(job.status)) {
             // Stop polling this id and reconcile with the server history.
+            setPollWarning(null)
             void refreshJobs()
             void queryClient.invalidateQueries({
               queryKey: ['training-readiness', workspaceId],
@@ -249,7 +293,11 @@ export default function DatasetTrainingPanel({
             )
             continue
           }
-          // Transient polling error: keep the previous status and retry.
+          // Transient polling error: keep the previous status and retry, but
+          // surface it so a silently failing poll is noticeable and recoverable.
+          setPollWarning(
+            getApiErrorMessage(error, 'Live status updates are temporarily unavailable; retrying.')
+          )
         }
       }
       if (!cancelled) {
@@ -437,6 +485,55 @@ export default function DatasetTrainingPanel({
       </details>
 
       <details className="matching-dataset-disclosure">
+        <summary>Worker health</summary>
+        {healthQuery.isError ? (
+          <p className="matching-training-error" role="status">
+            Worker health could not be loaded. Training may still work; this panel only
+            reports backend status.
+          </p>
+        ) : !health ? (
+          <p className="mt-2">Checking worker health…</p>
+        ) : (
+          <div className="matching-training-history mt-2">
+            <p>
+              Pipeline status:{' '}
+              <span
+                data-testid="training-health-status"
+                className={`status-pill ${health.status === 'healthy' ? 'success' : health.status === 'degraded' ? 'warning' : 'error'}`}
+              >
+                {health.status}
+              </span>{' '}
+              {health.any_worker_healthy
+                ? `· a worker polled ${formatAge(
+                    Math.min(
+                      ...health.workers
+                        .map(w => w.last_poll_success_age_seconds)
+                        .filter((v): v is number => v != null)
+                    )
+                  )}`
+                : '· no worker has polled successfully recently'}
+            </p>
+            {health.reasons.length > 0 && (
+              <ul className="matching-training-error">
+                {health.reasons.map(reason => (
+                  <li key={reason}>{reason}</li>
+                ))}
+              </ul>
+            )}
+            <p>
+              Queued beyond SLA: {health.queued_jobs.queued_over_sla} · Expired leases:{' '}
+              {health.queued_jobs.running_lease_expired} · Pending outbox:{' '}
+              {health.outbox.pending_count} · Registered models: {health.registry.registered_models}
+            </p>
+            <p>
+              Queue: {health.queue_configuration.topic} /{' '}
+              {health.queue_configuration.consumer_group} / {health.queue_configuration.region}
+            </p>
+          </div>
+        )}
+      </details>
+
+      <details className="matching-dataset-disclosure">
         <summary>Training history</summary>
         {lastTraining ? (
           <div className="matching-training-history">
@@ -486,6 +583,9 @@ export default function DatasetTrainingPanel({
                 </span>
                 {job.status === 'failed' && job.error_details && (
                   <p className="matching-training-error">{job.error_details}</p>
+                )}
+                {progressDetail(job) && job.status !== 'failed' && (
+                  <p className="matching-training-progress">{progressDetail(job)}</p>
                 )}
                 {job.status === 'succeeded' && job.metrics && Object.keys(job.metrics).length > 0 && (
                   <p className="matching-training-metrics">
@@ -559,6 +659,19 @@ export default function DatasetTrainingPanel({
           {submitError && (
             <p role="alert" className="matching-training-error">
               {submitError}
+            </p>
+          )}
+          {historyError && (
+            <p role="status" className="matching-training-error">
+              {historyError}{' '}
+              <button type="button" className="link-button" onClick={() => void refreshJobs()}>
+                Retry
+              </button>
+            </p>
+          )}
+          {pollWarning && (
+            <p role="status" className="matching-training-error">
+              {pollWarning}
             </p>
           )}
           {!canTrain &&

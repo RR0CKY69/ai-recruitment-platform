@@ -13,6 +13,8 @@ import {
 import {
   submitModelTraining,
   fetchTrainingReadiness as fetchDurableTrainingReadiness,
+  fetchModelExperiments,
+  type ModelExperimentsResponse,
   type SubmitTrainingResponse,
 } from '../ml-models/api'
 import SuitabilityPanel from './SuitabilityPanel'
@@ -37,19 +39,19 @@ const MODEL_CARDS = [
   {
     id: 'suitability' as OutputId,
     name: 'Suitability Prediction',
-    algorithm: 'Random Forest Classifier',
+    algorithm: 'RandomForestClassifier · 0.1.634-exp',
     description: 'Predict candidate suitability from human-reviewed candidate-job examples.',
   },
   {
     id: 'ranking' as OutputId,
     name: 'Candidate Ranking',
-    algorithm: 'Heuristic from suitability scores (no trained ranker)',
-    description: 'Order candidates by experimental suitability scores; RF and HGB are not registered.',
+    algorithm: 'RandomForestRegressor · 1.0.2-exp',
+    description: 'Order assigned candidates by continuous ordinal relevance predictions.',
   },
   {
     id: 'segmentation' as OutputId,
     name: 'Candidate Segmentation',
-    algorithm: 'K-Means Clustering',
+    algorithm: 'KMeans · 1.0.0-exp',
     description: 'Group similar profiles using non-sensitive profile features.',
   },
 ]
@@ -120,6 +122,11 @@ export default function AIMatchingCenter({
     queryFn: () => fetchDurableTrainingReadiness(wsId),
     enabled: !!wsId,
   })
+  const experimentsQuery = useQuery<ModelExperimentsResponse>({
+    queryKey: ['model-experiments', wsId],
+    queryFn: () => fetchModelExperiments(wsId),
+    enabled: !!wsId,
+  })
 
   const suitability = useMutation({
     mutationFn: () => predictSuitability(wsId, jobId),
@@ -160,6 +167,7 @@ export default function AIMatchingCenter({
           ? segmentation
           : null
   const dataset = catalogQuery.data?.dataset
+  const experiments = experimentsQuery.data
 
   return (
     <section className="matching-ai-capabilities" aria-label="AI Matching Capabilities">
@@ -177,6 +185,60 @@ export default function AIMatchingCenter({
           title="Could not load ML capability status"
           description={getApiErrorMessage(catalogQuery.error, 'The capability service did not respond.')}
         />
+      )}
+      {experimentsQuery.isError && (
+        <ErrorState
+          title="Model Lab is unavailable"
+          description={getApiErrorMessage(experimentsQuery.error, 'Verified experiment metadata could not be loaded.')}
+        />
+      )}
+      {experiments?.available && (
+        <section className="matching-model-lab" aria-label="Model Lab" data-testid="model-lab">
+          <div className="matching-model-lab-header">
+            <div>
+              <p className="matching-ai-eyebrow">Model Lab</p>
+              <h2>Verified model snapshot</h2>
+              <p>{experiments.comparison_note}</p>
+            </div>
+            <span className="status-pill warning">Experimental · human review required</span>
+          </div>
+          <div className="matching-model-lab-facts">
+            <div><span>Training pairs</span><strong>{experiments.dataset_snapshot?.reviewed_pairs ?? '—'}</strong></div>
+            <div><span>Job groups</span><strong>{experiments.dataset_snapshot?.job_groups ?? '—'}</strong></div>
+            <div><span>Labels</span><strong>0: {experiments.dataset_snapshot?.label_counts['0'] ?? '—'} · 1: {experiments.dataset_snapshot?.label_counts['1'] ?? '—'} · 2: {experiments.dataset_snapshot?.label_counts['2'] ?? '—'}</strong></div>
+            <div><span>Artifact store</span><strong>{experiments.artifact_availability}</strong></div>
+          </div>
+          <p className="matching-model-lab-fingerprint">
+            Dataset fingerprint <code>{experiments.dataset_snapshot?.fingerprint}</code>
+          </p>
+          <div className="matching-model-lab-models">
+            {experiments.experiments.map(model => (
+              <article key={model.capability} className="matching-model-lab-model">
+                <div>
+                  <span className="status-pill neutral">{model.lifecycle}</span>
+                  <h3>{model.name}</h3>
+                </div>
+                <p>{model.algorithm} · {model.model_version}</p>
+                <small>SHA-256: {model.artifact?.sha256 ?? 'not reported'}</small>
+              </article>
+            ))}
+            <article className="matching-model-lab-model">
+              <div><span className="status-pill neutral">baseline</span><h3>TF-IDF similarity</h3></div>
+              <p>Cosine similarity · unchanged matching baseline</p>
+              <small>No learned artifact; candidate-level scores are shown only in authenticated matching output.</small>
+            </article>
+          </div>
+          {experiments.comparison && (
+            <div className="matching-model-lab-table">
+              <table className="table-shell">
+                <caption>GroupKFold out-of-fold benchmark · temporary fold-fitted estimators</caption>
+                <thead><tr><th>Model</th><th>NDCG@3</th><th>NDCG@5</th><th>P@1</th><th>P@3</th><th>P@5</th><th>R@5</th><th>R@10</th></tr></thead>
+                <tbody>{experiments.comparison.map(row => <tr key={row.name}><th scope="row">{row.name}</th><td>{row.ndcg_at_3.toFixed(4)}</td><td>{row.ndcg_at_5.toFixed(4)}</td><td>{row.precision_at_1.toFixed(4)}</td><td>{row.precision_at_3.toFixed(4)}</td><td>{row.precision_at_5.toFixed(4)}</td><td>{row.recall_at_5.toFixed(4)}</td><td>{row.recall_at_10.toFixed(4)}</td></tr>)}</tbody>
+              </table>
+              <p className="matching-model-lab-note">P@5 and R@10 have limited discriminative value because candidate pools are small. These are historical benchmark facts, not current database counts or predictions from the registered full-dataset artifacts.</p>
+            </div>
+          )}
+        </section>
       )}
       {dataset && (
         <DatasetTrainingPanel dataset={dataset} historyRefreshToken={historyRefreshToken} />
@@ -198,7 +260,7 @@ export default function AIMatchingCenter({
                 ? 'Available'
                 : suitabilityAvailable ? 'Experimental model' : 'Unavailable'
               : isRanking
-                ? 'Heuristic only'
+                ? 'Registered experimental model'
                 : segmentationReady ? 'On-demand ready' : 'Blocked: insufficient profiles'
             const readinessStatus = readiness
               ? readiness.eligible ? 'Dataset eligible' : 'More data needed'
@@ -267,7 +329,7 @@ export default function AIMatchingCenter({
                     className="button-secondary matching-card-button"
                     disabled={!jobId || !canRun || activeMutation?.isPending}
                     onClick={() => runModel(model.id)}
-                    aria-label={`Run ${model.name}${isRanking ? ' (heuristic)' : ''}`}
+                     aria-label={`Run ${model.name}`}
                   >
                     Run model
                   </button>

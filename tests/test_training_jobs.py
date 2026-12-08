@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -33,6 +34,7 @@ from ml_project.training import outbox
 from ml_project.training.repository import (
     TrainingJobNotFound,
     archive_training_jobs,
+    cancel_training_job,
     claim_training_job,
     complete_training_job,
     create_training_job_and_outbox,
@@ -1098,6 +1100,153 @@ def test_fail_training_job_boundary_at_max_retries(session):
     job = get_training_job(session, job.id, workspace.id)
     assert job.status == "failed"
     assert job.retry_count == 4
+
+
+def test_cancel_training_job_is_fenced_by_attempt(session):
+    """M2: cancellation is consistent with attempt fencing, like complete/fail."""
+    user, workspace = _seed_workspace(session)
+    fp = _fingerprint(session, workspace.id)
+    job, _ = create_training_job_and_outbox(
+        session,
+        workspace_id=workspace.id,
+        requested_by_id=user.id,
+        model_type="suitability",
+        dataset_fingerprint=fp,
+    )
+    session.commit()
+    claimed = claim_once(session, job.id)
+    owning_attempt = claimed.active_attempt_id
+
+    # Cancel with the owning attempt token succeeds.
+    assert cancel_training_job(session, job, attempt_id=owning_attempt) is True
+    session.commit()
+    job = get_training_job(session, job.id, workspace.id)
+    assert job.status == "cancelled"
+    assert job.completed_at is not None
+
+    # A cancel with a different attempt on a terminal job is a no-op (fencing lost).
+    assert cancel_training_job(session, job, attempt_id=uuid4()) is False
+    session.commit()
+    job = get_training_job(session, job.id, workspace.id)
+    assert job.status == "cancelled"  # unchanged
+
+    # A queued job with no active attempt can be cancelled directly.
+    job2, _ = create_training_job_and_outbox(
+        session,
+        workspace_id=workspace.id,
+        requested_by_id=user.id,
+        model_type="suitability",
+        dataset_fingerprint=fp,
+    )
+    session.commit()
+    assert cancel_training_job(session, job2) is True
+    session.commit()
+    job2 = get_training_job(session, job2.id, workspace.id)
+    assert job2.status == "cancelled"
+
+
+def test_retry_is_by_redelivery_and_create_retry_outbox_is_removed(session):
+    """M4: retries are driven by queue redelivery + persisted retry_count;
+    there is no separate ``create_retry_outbox`` retry path."""
+    import ml_project.training.repository as repository_module
+
+    assert not hasattr(repository_module, "create_retry_outbox")
+
+    user, workspace = _seed_workspace(session)
+    fp = _fingerprint(session, workspace.id)
+    job, entry = create_training_job_and_outbox(
+        session,
+        workspace_id=workspace.id,
+        requested_by_id=user.id,
+        model_type="suitability",
+        dataset_fingerprint=fp,
+    )
+    session.commit()
+    claimed = claim_once(session, job.id)
+
+    fail_training_job(session, claimed, error_details="boom", retry_count=1)
+    session.commit()
+
+    job = get_training_job(session, job.id, workspace.id)
+    assert job.status == "queued"  # back to the queue for redelivery
+    assert job.retry_count == 1  # persisted, not reset
+    assert job.heartbeat_at is None  # lease cleared
+
+    # No separate retry outbox intent was written: only the original submission.
+    rows = session.scalars(
+        select(TrainingOutbox).where(TrainingOutbox.aggregate_id == job.id)
+    ).all()
+    assert [row.id for row in rows] == [entry.id]
+    assert entry.status == "pending"
+
+
+def test_submit_training_rejects_missing_dataset_fingerprint(monkeypatch):
+    """L1: a submission whose readiness reports no dataset fingerprint is
+    rejected with 409 instead of storing an empty fingerprint."""
+    from fastapi.testclient import TestClient
+
+    from ml_project.api.main import app
+    from ml_project.api.dependencies import get_api_session
+    from ml_project.api.schemas import ModelTrainingReadinessResponse
+    from ml_project.models import Base, User, Workspace, WorkspaceMember
+    from ml_project.security import create_access_token
+
+    monkeypatch.setenv("JWT_SECRET_KEY", "test-l1-secret-key-with-32-bytes!")
+    monkeypatch.setenv("JWT_ISSUER", "test-l1")
+    monkeypatch.setenv("JWT_AUDIENCE", "test-l1-clients")
+
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+
+    user = User(email="l1@example.test", password_hash="p", full_name="L1", is_active=True)
+    ws = Workspace(name="L1 WS", slug="l1-ws")
+    session.add_all([user, ws])
+    session.flush()
+    session.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id, role="ADMIN"))
+    session.commit()
+
+    def session_dependency():
+        yield session
+
+    app.dependency_overrides[get_api_session] = session_dependency
+    try:
+        readiness = ModelTrainingReadinessResponse(
+            model_type="suitability",
+            eligible=True,
+            can_train_now=True,
+            blockers=[],
+            reason="ready",
+            dataset_fingerprint=None,  # missing fingerprint
+            eligible_jobs=1,
+            eligible_pairs=1,
+            required_jobs=1,
+            required_pairs=1,
+        )
+        monkeypatch.setattr(
+            "ml_project.api.routers.training._readiness_for_model_type",
+            lambda session, workspace_id, model_type, *, durable: readiness,
+        )
+
+        with TestClient(app) as client:
+            token = create_access_token(user.id)
+            response = client.post(
+                "/training/jobs",
+                json={"workspace_id": str(ws.id), "model_type": "suitability"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert detail["can_train_now"] is False
+        assert any("fingerprint" in blocker for blocker in detail["blockers"])
+    finally:
+        app.dependency_overrides.pop(get_api_session, None)
+        session.close()
+        engine.dispose()
 
 
 def test_duplicate_delivery_of_inflight_job_is_not_double_processed(session):
