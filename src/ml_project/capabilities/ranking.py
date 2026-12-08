@@ -19,12 +19,11 @@ import io
 from typing import Any
 
 import joblib
-import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.artifact_storage import get_artifact_storage
+from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.capabilities.suitability import CLASS_LABELS
 from ml_project.config import get_artifact_storage_settings
 from ml_project.evaluation import evaluate_job_ranking
@@ -127,7 +126,6 @@ def predict_trained_job_ranking(
         model_id = ModelVersionID(RANKING_MODEL_NAME, str(record["version"]))
 
         if settings.is_tigris:
-            from ml_project.artifact_storage import get_artifact_storage
             storage = get_artifact_storage(settings, read_only=True)
             data = storage.download_model(str(record["version"]))
             estimator = joblib.load(io.BytesIO(data))

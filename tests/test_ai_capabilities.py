@@ -697,3 +697,79 @@ def test_suitability_falls_back_when_postgres_reports_missing_registry_table(
     )
     assert len(result["predictions"]) == 3
     assert calls["n"] == 1
+
+
+def test_ranking_tigris_fallback_works_without_local_registry(
+    db, seeded, tmp_path, monkeypatch
+):
+    """An empty Vercel filesystem must use Tigris metadata without shadowing imports."""
+    import hashlib
+    import io
+
+    import joblib
+    from sklearn.ensemble import RandomForestRegressor
+
+    workspace_id = seeded["workspace"].id
+    job = seeded["jobs"][0]
+    candidates = list(
+        db.scalars(
+            select(Candidate).where(
+                Candidate.workspace_id == workspace_id,
+                Candidate.id.in_(
+                    select(JobCandidate.candidate_id).where(JobCandidate.job_id == job.id)
+                ),
+            )
+        ).all()
+    )
+    dataset = build_training_dataset(db, workspace_id=workspace_id)
+    estimator = RandomForestRegressor(n_estimators=3, random_state=42).fit(
+        dataset.features, dataset.target
+    )
+    buffer = io.BytesIO()
+    joblib.dump(estimator, buffer)
+    artifact = buffer.getvalue()
+    checksum = hashlib.sha256(artifact).hexdigest()
+    metadata = {
+        "model_name": ranking.RANKING_MODEL_NAME,
+        "version": ranking.RANKING_MODEL_VERSION,
+        "model_version_id": f"{ranking.RANKING_MODEL_NAME}__{ranking.RANKING_MODEL_VERSION}",
+        "dataset_fingerprint": "test-fingerprint",
+        "extra": {"workspace_id": str(workspace_id)},
+        "artifact": {"sha256": checksum},
+        "feature_columns": list(dataset.features.columns),
+    }
+
+    class TigrisSettings:
+        is_tigris = True
+
+    class FakeStorage:
+        def download_metadata(self, _version):
+            return metadata
+
+        def download_model(self, _version):
+            return artifact
+
+        def verify_model_sha256(self, _version, expected):
+            return expected == checksum
+
+    monkeypatch.setattr(
+        ranking,
+        "get_artifact_storage_settings",
+        lambda: TigrisSettings(),
+    )
+    monkeypatch.setattr(
+        ranking,
+        "get_artifact_storage",
+        lambda _settings, read_only=True: FakeStorage(),
+    )
+
+    result = ranking.predict_trained_job_ranking(
+        db, job, candidates, registry_root=tmp_path / "empty-registry"
+    )
+
+    assert result is not None
+    assert result["model_version"] == ranking.RANKING_MODEL_VERSION
+    assert len(result["entries"]) == len(candidates)
+    assert [entry["rank"] for entry in result["entries"]] == list(
+        range(1, len(candidates) + 1)
+    )
