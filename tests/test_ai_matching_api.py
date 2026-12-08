@@ -151,7 +151,7 @@ def _register_snapshot(factory, registry_root, workspace_id):
     registry = ModelRegistry(root=registry_root)
     create_experimental_snapshot(
         registry,
-        ModelVersionID("suitability-rf", "0.1.1-exp"),
+        ModelVersionID("suitability-rf", "0.1.634-exp"),
         dataset,
         algorithm="random_forest",
         seed=42,
