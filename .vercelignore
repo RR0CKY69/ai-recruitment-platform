@@ -1,6 +1,7 @@
 .venv/
 node_modules/
-frontend/
+frontend/node_modules/
+frontend/dist/
 models/
 data/
 reports/

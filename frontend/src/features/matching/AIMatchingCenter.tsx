@@ -10,6 +10,8 @@ import {
   rankCandidates,
   type ModelTrainingReadiness,
 } from './aiApi'
+import { fetchMatching, type MatchResult } from './api'
+import type { SuitabilityResponse } from './aiApi'
 import {
   submitModelTraining,
   fetchTrainingReadiness as fetchDurableTrainingReadiness,
@@ -133,13 +135,39 @@ export default function AIMatchingCenter({
     onSuccess: () => setActiveRunAt(new Date().toISOString()),
   })
   const ranking = useMutation({
-    mutationFn: () => rankCandidates(wsId, jobId),
+    mutationFn: async () => {
+      const ranked = await rankCandidates(wsId, jobId)
+      const [suitabilityResult, matchingResult] = await Promise.allSettled([
+        queryClient.fetchQuery<SuitabilityResponse>({
+          queryKey: ['ai-suitability', wsId, jobId],
+          queryFn: () => predictSuitability(wsId, jobId),
+          staleTime: 60_000,
+        }),
+        queryClient.fetchQuery<MatchResult[]>({
+          queryKey: ['matching', wsId, jobId],
+          queryFn: () => fetchMatching(wsId, jobId),
+          staleTime: 60_000,
+        }),
+      ])
+      return {
+        ranking: ranked,
+        suitability: suitabilityResult.status === 'fulfilled' ? suitabilityResult.value : null,
+        matching: matchingResult.status === 'fulfilled' ? matchingResult.value : null,
+        suitabilityUnavailable: suitabilityResult.status === 'rejected',
+        matchingUnavailable: matchingResult.status === 'rejected',
+      }
+    },
     onSuccess: () => setActiveRunAt(new Date().toISOString()),
   })
   const segmentation = useMutation({
     mutationFn: () => fetchSegmentation(wsId),
     onSuccess: () => setActiveRunAt(new Date().toISOString()),
   })
+  useEffect(() => {
+    suitability.reset()
+    ranking.reset()
+    segmentation.reset()
+  }, [wsId, jobId])
   const capabilities = catalogQuery.data?.capabilities ?? []
   const capabilityFor = (id: OutputId) => capabilities.find(capability => capability.key === id)
   const readinessFor = (id: OutputId) =>
@@ -421,7 +449,15 @@ export default function AIMatchingCenter({
             ) : activeOutputId === 'suitability' && suitability.data ? (
               <SuitabilityPanel data={suitability.data} jobTitle={job?.title ?? null} />
             ) : activeOutputId === 'ranking' && ranking.data ? (
-              <RankingPanel data={ranking.data} readiness={null} jobTitle={job?.title ?? null} />
+              <RankingPanel
+                data={ranking.data.ranking}
+                suitability={ranking.data.suitability}
+                matching={ranking.data.matching}
+                suitabilityUnavailable={ranking.data.suitabilityUnavailable}
+                matchingUnavailable={ranking.data.matchingUnavailable}
+                readiness={null}
+                jobTitle={job?.title ?? null}
+              />
             ) : activeOutputId === 'segmentation' && segmentation.data ? (
               <SegmentationPanel data={segmentation.data} />
             ) : (

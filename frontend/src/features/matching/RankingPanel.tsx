@@ -1,16 +1,20 @@
-import type { RankingReadiness, RankingResponse } from './aiApi'
-
-function componentValue(entry: RankingResponse['entries'][number], key: string) {
-  const value = entry.explanation_components[key]
-  return typeof value === 'number' ? value : null
-}
+import type { RankingReadiness, RankingResponse, SuitabilityResponse } from './aiApi'
+import type { MatchResult } from './api'
 
 export default function RankingPanel({
   data,
+  suitability,
+  matching,
+  suitabilityUnavailable = false,
+  matchingUnavailable = false,
   readiness,
   jobTitle,
 }: {
   data: RankingResponse | null
+  suitability: SuitabilityResponse | null
+  matching: MatchResult[] | null
+  suitabilityUnavailable?: boolean
+  matchingUnavailable?: boolean
   readiness: RankingReadiness | null
   jobTitle?: string | null
 }) {
@@ -37,6 +41,11 @@ export default function RankingPanel({
          Candidates are ordered by continuous predicted ordinal relevance from the registered ranking model.
         This display does not change pipeline stages or shortlist decisions.
       </p>
+      {(suitabilityUnavailable || matchingUnavailable) && (
+        <p className="mt-2 text-xs text-amber-200/90" role="status">
+          Some supporting metrics could not be loaded. Missing values are shown as “Not calculated”.
+        </p>
+      )}
 
       {currentReadiness && (
         <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/30 p-3 text-xs text-slate-300">
@@ -78,24 +87,38 @@ export default function RankingPanel({
         </p>
       ) : (
         <div className="mt-3 overflow-x-auto">
-          <table className="table-shell min-w-full">
+          <table className="table-shell w-full table-fixed text-xs">
             <thead>
               <tr>
-                <th>Rank</th>
-                <th>Candidate</th>
-                <th>Suitability</th>
-                <th>Expected relevance</th>
-                <th>TF-IDF</th>
-                <th>Skill coverage</th>
-                <th>Experience</th>
+                <th className="w-[6%]" title="Order produced by the ranking regressor">Rank</th>
+                <th className="w-[25%]" title="Joined by candidate UUID">Candidate</th>
+                <th className="w-[16%]" title="RandomForestClassifier suitability class, not ranking relevance">Suitability</th>
+                <th className="w-[14%]" title="RandomForestRegressor continuous ordinal relevance on a 0–2 scale">Expected relevance</th>
+                <th className="w-[13%]" title="Existing TF-IDF cosine similarity on a 0–1 scale">TF-IDF</th>
+                <th className="w-[13%]" title="Existing matching signal normalized to a percentage">Skill coverage</th>
+                <th className="w-[13%]" title="Existing experience compatibility signal">Experience</th>
               </tr>
             </thead>
             <tbody>
               {data.entries.map(entry => {
-                const tfidf = componentValue(entry, 'tfidf_similarity')
-                const coverage = componentValue(entry, 'skill_coverage_percent')
-                const gap = componentValue(entry, 'experience_gap')
-                const unknown = componentValue(entry, 'experience_unknown')
+                const suitabilityPrediction = suitability?.predictions.find(
+                  prediction => prediction.candidate_id === entry.candidate_id,
+                )
+                const matchingResult = matching?.find(result => result.candidate_id === entry.candidate_id)
+                const tfidf = matchingResult?.tfidf_similarity
+                  ?? suitabilityPrediction?.signals.tfidf_similarity
+                  ?? null
+                const coverage = matchingResult?.skill_coverage == null
+                  ? suitabilityPrediction?.signals.skill_coverage_percent ?? null
+                  : matchingResult.skill_coverage * 100
+                const unknown = suitabilityPrediction?.signals.experience_unknown
+                const experience = matchingResult?.experience_compatibility
+                  ?? (unknown === true
+                    ? 'Unknown'
+                    : suitabilityPrediction?.signals.experience_gap == null
+                      ? null
+                      : `${suitabilityPrediction.signals.experience_gap >= 0 ? '+' : ''}${suitabilityPrediction.signals.experience_gap} years`)
+                const notCalculated = <span title="This metric was not returned by the supporting endpoint">Not calculated</span>
                 return (
                   <tr key={entry.candidate_id}>
                     <td className="align-top font-semibold">{entry.rank}</td>
@@ -109,13 +132,11 @@ export default function RankingPanel({
                         </ul>
                       </details>
                     </td>
-                    <td className="align-top">{entry.predicted_class ?? '—'}</td>
+                    <td className="align-top">{suitabilityPrediction?.predicted_class ?? notCalculated}</td>
                     <td className="align-top">{entry.expected_relevance.toFixed(2)} / 2</td>
-                    <td className="align-top">{tfidf == null ? '—' : tfidf.toFixed(3)}</td>
-                    <td className="align-top">{coverage == null ? '—' : `${coverage.toFixed(1)}%`}</td>
-                    <td className="align-top">
-                      {unknown === 1 ? 'Unknown' : gap == null ? '—' : `${gap >= 0 ? '+' : ''}${gap} years`}
-                    </td>
+                    <td className="align-top">{tfidf == null ? notCalculated : tfidf.toFixed(3)}</td>
+                    <td className="align-top">{coverage == null ? notCalculated : `${coverage.toFixed(1)}%`}</td>
+                    <td className="align-top">{experience ?? notCalculated}</td>
                   </tr>
                 )
               })}

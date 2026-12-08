@@ -11,6 +11,10 @@ vi.mock('./aiApi', () => ({
   rankCandidates: vi.fn(),
 }))
 
+vi.mock('./api', () => ({
+  fetchMatching: vi.fn(),
+}))
+
 const submitModelTraining = vi.fn()
 const fetchTrainingHistory = vi.fn()
 const fetchTrainingJob = vi.fn()
@@ -35,6 +39,7 @@ import {
   predictSuitability,
   rankCandidates,
 } from './aiApi'
+import { fetchMatching } from './api'
 import type { ModelTrainingReadiness } from './aiApi'
 import type { TrainingJob } from '../ml-models/api'
 import AIMatchingCenter from './AIMatchingCenter'
@@ -92,6 +97,7 @@ function setup() {
   fetchTrainingJob.mockResolvedValue(undefined)
   submitModelTraining.mockReset()
   fetchModelExperiments.mockResolvedValue({ available: false, experiments: [] })
+  vi.mocked(fetchMatching).mockResolvedValue([])
 }
 
 function renderCenter(wsId = 'ws-1') {
@@ -204,6 +210,87 @@ test('one dynamic output replaces the previous model output', async () => {
   expect(await screen.findByText('Ranked Candidate')).toBeInTheDocument()
   expect(screen.queryByText('Suitability Candidate')).not.toBeInTheDocument()
   expect(screen.getAllByRole('region', { name: 'Model output' })).toHaveLength(1)
+})
+
+test('ranking joins supporting scores by candidate UUID', async () => {
+  setup()
+  vi.mocked(predictSuitability).mockResolvedValue({
+    capability: 'suitability',
+    state: 'experimental',
+    model_version_id: 'suitability-rf__0.1.634-exp',
+    algorithm: 'RandomForestClassifier',
+    lifecycle_status: 'experimental',
+    dataset_fingerprint: 'fp',
+    feature_schema_version: '1',
+    feature_columns: [],
+    validation_strategy: 'GroupKFold',
+    fold_count: 5,
+    cross_validation_metrics: {},
+    predictions: [{
+      candidate_id: 'candidate-1',
+      candidate_name: 'Candidate One',
+      predicted_label: 2,
+      predicted_class: 'Suitable',
+      class_probabilities: {},
+      expected_relevance: 2,
+      max_probability: 0.9,
+      signals: {
+        matched_skills: [],
+        missing_skills: [],
+        skill_coverage_percent: 70,
+        experience_gap: 1,
+        experience_unknown: false,
+        tfidf_similarity: 0.7,
+        location_compatibility: 'Compatible',
+      },
+      rationale: [],
+    }],
+    class_labels: {},
+    uncalibrated_probabilities: true,
+    human_review_required: true,
+    warnings: [],
+  } as never)
+  vi.mocked(rankCandidates).mockResolvedValue({
+    capability: 'ranking',
+    state: 'experimental',
+    model_kind: 'trained',
+    basis: 'Registered ranking model',
+    readiness: { feasible_now: true, state: 'trainable', reason: 'Ready' },
+    limitations: [],
+    entries: [{
+      rank: 1,
+      candidate_id: 'candidate-1',
+      candidate_name: 'Candidate One',
+      predicted_class: null,
+      expected_relevance: 1.03,
+      explanation_components: {},
+      rationale: [],
+      tie_break_explanation: '',
+    }],
+  } as never)
+  vi.mocked(fetchMatching).mockResolvedValue([{
+    job_id: 'job-1',
+    candidate_id: 'candidate-1',
+    candidate_name: 'Candidate One',
+    current_title: null,
+    tfidf_similarity: 0.88,
+    skill_coverage: 0.75,
+    experience_compatibility: 'Meets minimum',
+    location_compatibility: 'Compatible',
+    semantic_similarity: null,
+    hybrid_score: null,
+    explanation: {},
+  }])
+
+  const user = userEvent.setup()
+  renderCenter()
+  await user.click(await screen.findByRole('button', { name: 'Run Candidate Ranking' }))
+
+  expect(await screen.findByText('Suitable')).toBeInTheDocument()
+  expect(screen.getByText('1.03 / 2')).toBeInTheDocument()
+  expect(screen.getByText('0.880')).toBeInTheDocument()
+  expect(screen.getByText('75.0%')).toBeInTheDocument()
+  expect(screen.getByText('Meets minimum')).toBeInTheDocument()
 })
 
 test('training stays disabled and explains the missing durable worker', async () => {
