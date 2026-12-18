@@ -187,7 +187,7 @@ def test_reconcile_flags_missing_mappings_without_inventing_labels(db, tmp_path:
         ]
     ).to_csv(tmp_path / "evaluation.csv", index=False)
 
-    canonical, report = reconcile(tmp_path, db)
+    _canonical, report = reconcile(tmp_path, db)
 
     assert report.unmapped_pairs == 1
     assert report.verified_labels == 0
@@ -195,7 +195,7 @@ def test_reconcile_flags_missing_mappings_without_inventing_labels(db, tmp_path:
 
 
 def test_reconcile_counts_pending_reviews_and_never_infers_class_zero(db, tmp_path: Path):
-    reviewer, workspace = _seed_workspace(db)
+    _reviewer, workspace = _seed_workspace(db)
     _seed_pair(db, workspace, "J001", "C001")  # association without any label
     pd.DataFrame(
         columns=["job_id", "candidate_id", "relevance_label", "label_review_status"]
@@ -397,7 +397,7 @@ def test_review_progress_counts_reviewed_and_pending(progress_api):
 
 
 def test_review_progress_requires_authentication_and_membership(progress_api):
-    client, workspace, outsider, reviewer, _session = progress_api
+    client, workspace, outsider, _reviewer, _session = progress_api
     app.dependency_overrides.pop(get_current_user, None)
     assert client.get(
         "/evaluations/progress", params={"workspace_id": str(workspace.id)}
@@ -418,7 +418,7 @@ def test_review_progress_requires_authentication_and_membership(progress_api):
 def test_dataset_readiness_metrics_and_targets(tmp_path: Path, db):
     reviewer, workspace = _seed_workspace(db)
     reviewed = _seed_pair(db, workspace, "J001", "C001")
-    pending = _seed_pair(db, workspace, "J010", "C002")  # distinct job keeps IDs valid
+    _seed_pair(db, workspace, "J010", "C002")  # distinct job keeps IDs valid
     unmapped = _seed_pair(db, workspace, None, None)
     db.add_all(
         [
@@ -525,16 +525,18 @@ def test_unmapped_records_visible_and_excluded_until_resolved(tmp_path: Path, db
 
 
 def test_confirmed_legacy_mapping_prevents_duplicates_and_requires_admin(progress_api, monkeypatch):
-    from ml_project.api.schemas import LegacyIdConfirmRequest
+    from fastapi import HTTPException
+
     from ml_project.api.routers.jobs_candidates import (
         confirm_candidate_legacy_id,
         confirm_job_legacy_id,
     )
-    from fastapi import HTTPException
+    from ml_project.api.schemas import LegacyIdConfirmRequest
 
-    client, workspace, outsider, reviewer, session = progress_api
+    _client, workspace, outsider, reviewer, session = progress_api
     # Locate the seeded job (J001) and first candidate via the session through the API row data.
-    from ml_project.models import Candidate as CandidateModel, Job as JobModel
+    from ml_project.models import Candidate as CandidateModel
+    from ml_project.models import Job as JobModel
     # Use the dependency override session directly.
     session = next(app.dependency_overrides[get_api_session]())
 
@@ -613,8 +615,8 @@ def test_confirmed_legacy_mapping_prevents_duplicates_and_requires_admin(progres
 
 def test_no_synthetic_or_inferred_labels_in_export(tmp_path: Path, db):
     """Unreviewed pairs never appear in the canonical dataset, in any class."""
-    reviewer, workspace = _seed_workspace(db)
-    pair = _seed_pair(db, workspace, "J001", "C001")  # left unreviewed on purpose
+    _reviewer, workspace = _seed_workspace(db)
+    _seed_pair(db, workspace, "J001", "C001")  # left unreviewed on purpose
     db.commit()
     pd.DataFrame(
         columns=["job_id", "candidate_id", "relevance_label", "label_review_status"]
@@ -913,7 +915,7 @@ def test_conflict_excluded_even_when_db_label_equals_csv_class_counts(tmp_path: 
 def test_readiness_distinguishes_reviewed_from_conflict_free(progress_api):
     """Two reviewers disagreeing on one pair: the pair counts as reviewed but
     never as conflict-free, and is surfaced as a workspace conflict issue."""
-    client, workspace, _outsider, reviewer, session = progress_api
+    client, workspace, _outsider, _reviewer, session = progress_api
     from ml_project.models import Candidate as CandidateModel
 
     # Dispute the SAME pair that is already reviewed (first association).

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import jwt
@@ -90,7 +90,7 @@ def _add_user(factory, *, email="admin@example.com", is_active=True, password=TE
 
 def _signed_token(*, secret=TEST_JWT_SECRET, claims=None):
     settings = get_jwt_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(uuid4()),
         "iat": now,
@@ -650,7 +650,7 @@ def test_me_rejects_unsigned_token_algorithm(auth_client):
     client, factory = auth_client
     user_id = _add_user(factory)
     settings = get_jwt_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     token = jwt.encode(
         {
             "sub": str(user_id),
@@ -681,7 +681,7 @@ def test_me_rejects_expired_and_incorrectly_signed_tokens(auth_client):
     client, factory = auth_client
     user_id = _add_user(factory)
     settings = get_jwt_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     claims = {
         "sub": str(user_id),
         "iat": now - timedelta(minutes=5),
@@ -711,8 +711,8 @@ def test_me_rejects_missing_required_jwt_claims(auth_client):
     token = jwt.encode(
         {
             "sub": str(user_id),
-            "iat": datetime.now(timezone.utc),
-            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+            "iat": datetime.now(UTC),
+            "exp": datetime.now(UTC) + timedelta(minutes=5),
             "iss": settings.issuer,
         },
         TEST_JWT_SECRET,
@@ -978,7 +978,7 @@ def test_refresh_rejects_missing_invalid_expired_revoked(auth_client):
     assert login_response.status_code == 200
     with factory() as session:
         refresh_session = session.query(RefreshSession).one()
-        refresh_session.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        refresh_session.expires_at = datetime.now(UTC) - timedelta(seconds=1)
         session.commit()
     expired_response = client.post("/auth/refresh", headers={"Origin": "http://localhost:5173"})
     assert expired_response.status_code == 401
@@ -995,7 +995,7 @@ def test_refresh_rejects_missing_invalid_expired_revoked(auth_client):
     assert login_response.status_code == 200
     with factory() as session:
         refresh_session = session.query(RefreshSession).order_by(RefreshSession.created_at.desc()).first()
-        refresh_session.revoked_at = datetime.now(timezone.utc)
+        refresh_session.revoked_at = datetime.now(UTC)
         session.commit()
     client.cookies.set("refresh_token", login_response.cookies.get("refresh_token"))
     revoked_response = client.post("/auth/refresh", headers={"Origin": "http://localhost:5173"})

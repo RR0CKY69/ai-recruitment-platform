@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -231,7 +231,7 @@ class ExperimentResult:
     aggregate_confusion_matrix: dict[str, Any]
     warnings: list[str] = field(default_factory=list)
     trained_at_utc: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(UTC).isoformat()
     )
     feature_schema_version: str = "2.1"
 
@@ -306,7 +306,7 @@ def run_experiment(
         else sorted(set(excluded_features)),
     }
     summary = {
-        "rows": int(len(dataset.target)),
+        "rows": len(dataset.target),
         "jobs": n_groups,
         "label_distribution": {
             str(k): int(v) for k, v in dataset.target.value_counts().sort_index().items()
@@ -376,8 +376,8 @@ def run_experiment(
                 np.asarray(y_valid), predictions
             )
             metrics["fold"] = fold_index
-            metrics["train_size"] = int(len(train_idx))
-            metrics["valid_size"] = int(len(valid_idx))
+            metrics["train_size"] = len(train_idx)
+            metrics["valid_size"] = len(valid_idx)
             metrics["valid_class_support"] = {str(k): v for k, v in support.items()}
             metrics["train_class_support"] = {
                 str(k): int(v)
@@ -417,7 +417,7 @@ def run_experiment(
         )
         results[model_name] = result
 
-        artifact_path = output_dir / f"{model_name}_{datetime.now(timezone.utc):%Y%m%d_%H%M%S}_{fingerprint[:8]}.json"
+        artifact_path = output_dir / f"{model_name}_{datetime.now(UTC):%Y%m%d_%H%M%S}_{fingerprint[:8]}.json"
         artifact_path.write_text(result.to_json(), encoding="utf-8")
 
     return results

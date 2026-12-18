@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import text
@@ -53,7 +53,7 @@ def main() -> int:
     )
     summary = {
         "experiment_id": EXPERIMENT_ID,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "dataset": results["random_forest"].dataset_summary,
         "ranking_metrics_feasibility": feasibility,
         "folds_validation_pairs": [list(dataset.pair_id.iloc[v]) for _, v in folds],

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -74,7 +74,7 @@ def seeded(db):
 def test_lifecycle_helpers_are_idempotent_and_read_chronologically(db, seeded):
     job = seeded["jobs"][0]
     candidate = seeded["candidates"][0]
-    first = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    first = datetime(2026, 1, 1, tzinfo=UTC)
     second = first + timedelta(days=2)
 
     opened = record_job_event(
@@ -178,7 +178,7 @@ def test_time_to_hire_analytics_reports_descriptive_history_only(db, seeded):
     )
     db.add(second_job)
     db.flush()
-    opened = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    opened = datetime(2026, 1, 1, tzinfo=UTC)
     filled = opened + timedelta(days=4)
     record_job_event(
         db,

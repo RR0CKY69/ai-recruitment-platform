@@ -1,12 +1,21 @@
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
 from ml_project.matching import match_candidates
 
+_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+
+pytestmark = pytest.mark.skipif(
+    not (_DATA_DIR / "jobs.csv").exists() or not (_DATA_DIR / "candidates.csv").exists(),
+    reason="requires the git-ignored local recruitment CSVs under data/",
+)
+
 
 def test_j001_tfidf_ranking_and_scores_remain_unchanged():
-    jobs = pd.read_csv("data/jobs.csv")
-    candidates = pd.read_csv("data/candidates.csv")
+    jobs = pd.read_csv(_DATA_DIR / "jobs.csv")
+    candidates = pd.read_csv(_DATA_DIR / "candidates.csv")
     job = jobs.loc[jobs["job_id"] == "J001"].iloc[0]
 
     result = match_candidates(job["description"], candidates)

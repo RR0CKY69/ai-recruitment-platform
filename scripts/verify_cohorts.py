@@ -8,16 +8,15 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
-from ml_project.cohort_metrics import cohort_metrics
 from ml_project.canonical_labels import (
     dataset_readiness_metrics,
     reconcile,
 )
+from ml_project.cohort_metrics import cohort_metrics
 from ml_project.config import PROJECT_ROOT
 from ml_project.database import get_default_session_factory
 
@@ -34,7 +33,7 @@ def main() -> int:
         }
         train_rows = canonical[~canonical["job_id"].isin(test_jobs)]
         training_view = {
-            "rows": int(len(train_rows)),
+            "rows": len(train_rows),
             "label_distribution": {
                 str(k): int((train_rows["relevance_label"] == k).sum())
                 for k in (0, 1, 2)

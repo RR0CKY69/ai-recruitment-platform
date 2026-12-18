@@ -363,7 +363,7 @@ def export_canonical_dataset(
     export = export.fillna("")
     export.to_csv(output_path, index=False)
     return {
-        "rows_exported": int(len(export)),
+        "rows_exported": len(export),
         "label_distribution": {
             str(k): int(v) for k, v in export["relevance_label"].value_counts().sort_index().items()
         },
@@ -401,7 +401,7 @@ DATASET_TARGETS = {
 
 
 def dataset_readiness_metrics(
-    canonical: pd.DataFrame, report: "ReconciliationReport"
+    canonical: pd.DataFrame, report: ReconciliationReport
 ) -> dict[str, object]:
     """Summarize canonical dataset growth against the working targets.
 
@@ -417,11 +417,10 @@ def dataset_readiness_metrics(
             label: int((canonical["relevance_label"] == label).sum()) for label in (0, 1, 2)
         }
         jobs_represented = int(canonical["job_id"].nunique())
-        per_job_total = report.total_pairs and None  # completeness measured via progress below
         complete_groups = None  # filled by caller using per-job progress
 
     metrics: dict[str, object] = {
-        "verified_pairs": int(len(canonical)),
+        "verified_pairs": len(canonical),
         "label_distribution": distribution,
         "jobs_represented": jobs_represented,
         "pending_reviews": report.pending_reviews,

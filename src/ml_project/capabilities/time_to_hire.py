@@ -10,7 +10,7 @@ instead of inventing targets.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from statistics import mean, median
 from typing import Any
 
@@ -175,7 +175,7 @@ def readiness(session: Session, workspace_id: Any | None = None) -> dict[str, An
 
 
 def _utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value
 
 
 def analytics(session: Session, workspace_id: Any) -> dict[str, Any]:
@@ -212,7 +212,7 @@ def analytics(session: Session, workspace_id: Any) -> dict[str, Any]:
         for job_id in opened.keys() & filled.keys()
         if filled[job_id] >= opened[job_id]
     ]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     open_job_ages = [
         {
             "job_id": job_id,

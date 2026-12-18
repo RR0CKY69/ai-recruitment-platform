@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -93,7 +93,7 @@ def evaluate(data_dir: Path, report_path: Path) -> dict[str, object]:
         "model_name": semantic.DEFAULT_MODEL,
         "model_version": semantic.DEFAULT_MODEL,
         "dataset_fingerprint": semantic.evaluation_dataset_fingerprint(),
-        "evaluation_timestamp": datetime.now(timezone.utc).isoformat(),
+        "evaluation_timestamp": datetime.now(UTC).isoformat(),
         "sample_count": sum(int(row["sample_count"]) for row in rows),
         "job_group_count": len(rows),
         "job_grouped": True,

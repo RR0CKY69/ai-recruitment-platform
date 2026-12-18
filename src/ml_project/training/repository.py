@@ -8,8 +8,7 @@ job mutation and its outbox record can commit atomically.
 from __future__ import annotations
 
 import hashlib
-import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -17,8 +16,8 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ml_project.models import (
-    TrainingJob,
     TrainingAttempt,
+    TrainingJob,
     TrainingOutbox,
     User,
     Workspace,
@@ -57,7 +56,7 @@ class TrainingJobNotFound(LookupError):
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _bounded_backoff(
@@ -70,7 +69,7 @@ def _bounded_backoff(
     """Return bounded exponential backoff with deterministic per-attempt jitter."""
     backoff = min(base_seconds * (2 ** max(0, attempt - 1)), maximum_seconds)
     jitter_limit = min(maximum_seconds - backoff, max(1, backoff // 5))
-    digest = hashlib.sha256(f"{identity}:{attempt}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"{identity}:{attempt}".encode()).digest()
     jitter = int.from_bytes(digest[:2], "big") % (jitter_limit + 1)
     return backoff + jitter
 
@@ -639,7 +638,7 @@ def is_lease_expired(job: TrainingJob, now: datetime | None = None) -> bool:
     # Normalize both datetimes to offset-aware for safe comparison.
     # SQLite may return offset-naive datetimes even when UTC was stored.
     if heartbeat.tzinfo is None:
-        heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+        heartbeat = heartbeat.replace(tzinfo=UTC)
     lease = job.lease_duration_seconds or DEFAULT_LEASE_DURATION_SECONDS
     return (now - heartbeat).total_seconds() > lease
 
@@ -896,7 +895,7 @@ def requeue_stranded_jobs(
             or job.created_at
         )
         if anchor is not None and anchor.tzinfo is None:
-            anchor = anchor.replace(tzinfo=timezone.utc)
+            anchor = anchor.replace(tzinfo=UTC)
         if older_than_seconds > 0:
             # Bounded exponential backoff with deterministic jitter so a queue
             # outage is retried progressively rather than in a tight loop. An

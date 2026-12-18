@@ -1,3 +1,5 @@
+from fastapi import HTTPException
+
 from ml_project.candidate_import import parse_candidate_csv, summary_for
 
 
@@ -18,9 +20,9 @@ def test_candidate_csv_maps_common_headers_and_preserves_commas_in_summary():
 
 def test_candidate_csv_reports_duplicate_rows_and_invalid_values():
     _headers, _mapping, rows = parse_candidate_csv(
-        "full_name,email,summary,experience_years,linkedin_url\n"
-        "First Person,first@example.com,Valid summary,3,https://linkedin.com/in/first\n"
-        "Duplicate Person,first@example.com,Another summary,not-a-number,not-a-url\n".encode()
+        b"full_name,email,summary,experience_years,linkedin_url\n"
+        b"First Person,first@example.com,Valid summary,3,https://linkedin.com/in/first\n"
+        b"Duplicate Person,first@example.com,Another summary,not-a-number,not-a-url\n"
     )
 
     assert rows[1].duplicate is True
@@ -48,7 +50,7 @@ def test_candidate_csv_rejects_more_than_two_thousand_rows():
 
     try:
         parse_candidate_csv("\n".join(rows).encode())
-    except Exception as error:
+    except HTTPException as error:
         assert "2000 rows" in str(error)
     else:
         raise AssertionError("Expected the row limit to be enforced")
@@ -67,7 +69,7 @@ def test_candidate_csv_rejects_malformed_csv():
 
     try:
         parse_candidate_csv(malformed)
-    except Exception as error:
+    except HTTPException as error:
         assert "could not be read" in str(error)
     else:
         raise AssertionError("Expected malformed CSV to be rejected")

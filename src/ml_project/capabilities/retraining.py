@@ -14,7 +14,7 @@ behaviour.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -172,7 +172,7 @@ def retrain_suitability(
     registry = ModelRegistry(registry_root)
     model_version = version or next_version(registry)
     model_id = ModelVersionID(suitability.MODEL_NAME, model_version)
-    run_id = experiment_id or f"retrain_{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}"
+    run_id = experiment_id or f"retrain_{datetime.now(UTC):%Y%m%dT%H%M%SZ}"
 
     results = run_experiment(
         dataset,

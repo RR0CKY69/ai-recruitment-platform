@@ -26,14 +26,14 @@ import pytest
 pytest.importorskip("uvicorn", reason="vercel.queue devserver needs uvicorn")
 pytest.importorskip("httpx", reason="vercel.queue needs httpx")
 
-from datetime import UTC, datetime  # noqa: E402
-from uuid import uuid4  # noqa: E402
+from uuid import uuid4
 
-from sqlalchemy import create_engine  # noqa: E402
-from sqlalchemy.orm import sessionmaker  # noqa: E402
-from sqlalchemy.pool import StaticPool  # noqa: E402
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from ml_project.models import (  # noqa: E402
+from ml_project.feature_extraction import build_training_dataset
+from ml_project.models import (
     Base,
     Candidate,
     CandidateSkill,
@@ -46,16 +46,15 @@ from ml_project.models import (  # noqa: E402
     Workspace,
     WorkspaceMember,
 )
-from ml_project.training import outbox  # noqa: E402
-from ml_project.training.repository import (  # noqa: E402
+from ml_project.training import outbox
+from ml_project.training.repository import (
     create_training_job_and_outbox,
     get_training_job,
     list_pending_outbox,
     mark_outbox_published,
 )
-from ml_project.training.worker import Worker, process_message  # noqa: E402
-from ml_project.feature_extraction import build_training_dataset  # noqa: E402
-from ml_project.training_harness import dataset_fingerprint  # noqa: E402
+from ml_project.training.worker import Worker, process_message
+from ml_project.training_harness import dataset_fingerprint
 
 TOPIC = "training-jobs"
 

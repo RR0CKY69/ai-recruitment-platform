@@ -1,4 +1,5 @@
 import importlib.util
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -166,7 +167,7 @@ def test_core_relationships_and_json_records_persist():
 
 def test_refresh_session_creation_user_relationship_token_hash_expiration_and_revocation():
     import uuid
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timedelta
 
     engine = _sqlite_engine()
     initialize_database(engine)
@@ -178,7 +179,7 @@ def test_refresh_session_creation_user_relationship_token_hash_expiration_and_re
         session.flush()
 
         family_id = uuid.uuid4()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires_at = now + timedelta(days=7)
         refresh_session = RefreshSession(
             user_id=user.id,

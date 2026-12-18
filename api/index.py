@@ -9,4 +9,3 @@ SRC_DIRECTORY = PROJECT_ROOT / "src"
 sys.path.insert(0, str(SRC_DIRECTORY))
 
 # Import the existing FastAPI application.
-from ml_project.api.main import app

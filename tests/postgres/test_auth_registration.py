@@ -7,7 +7,7 @@ via the postgres_client fixture. No SQLite-specific constructs are used.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import jwt
@@ -46,7 +46,7 @@ def _token(client, email: str, password: str = TEST_PASSWORD) -> str:
 
 def _signed_token(*, secret=TEST_JWT_SECRET, claims=None):
     settings = get_jwt_settings()
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload = {
         "sub": str(uuid4()),
         "iat": now,

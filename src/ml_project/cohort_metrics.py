@@ -8,8 +8,6 @@ application behavior.
 
 from __future__ import annotations
 
-from uuid import UUID
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,8 +15,6 @@ from ml_project.dataset_cohorts import (
     DASHBOARD_TEST_RECORDS,
     Cohort,
     association_cohort_from_uuids,
-    candidate_cohort,
-    job_cohort,
 )
 from ml_project.models import Candidate, EvaluationLabel, Job, JobCandidate
 

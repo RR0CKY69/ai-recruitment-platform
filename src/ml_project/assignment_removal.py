@@ -18,7 +18,7 @@ Design rules (preserved from the existing application design):
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -96,7 +96,7 @@ def unassign_job_candidate(
         return {"changed": False, "preserved_history": {"match_results": 0}}
 
     preserved = preserved_history_counts(session, association.id)
-    removed_at = performed_at or datetime.now(timezone.utc)
+    removed_at = performed_at or datetime.now(UTC)
     association.removed_at = removed_at
     association.removed_by_id = actor_id
     session.flush()

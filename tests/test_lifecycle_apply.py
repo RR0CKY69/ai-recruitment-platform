@@ -11,10 +11,8 @@ Apply mode must never run against the production database.
 
 from __future__ import annotations
 
-import hashlib
 import json
-from datetime import datetime, timezone
-from uuid import UUID, uuid4
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import create_engine, func, select, text
@@ -40,7 +38,6 @@ from ml_project.models import (
     Workspace,
 )
 
-UTC = timezone.utc
 OPENED_AT = "2026-10-15T09:00:00Z"
 HIRE_AT = "2026-11-01T12:00:00Z"
 
@@ -397,7 +394,7 @@ def test_existing_equivalent_event_is_skipped(seeded):
         workspace_id=seeded["workspace"].id,
         job_id=seeded["job"].id,
         event_type="OPENED",
-        occurred_at=datetime.fromisoformat(OPENED_AT.replace("Z", "+00:00")),
+        occurred_at=datetime.fromisoformat(OPENED_AT),
         evidence_reference="letter-2026-1015",
     )
     with Session(seeded["engine"]) as session:
@@ -406,7 +403,7 @@ def test_existing_equivalent_event_is_skipped(seeded):
                 workspace_id=seeded["workspace"].id,
                 job_id=seeded["job"].id,
                 event_type="OPENED",
-                occurred_at=datetime.fromisoformat(OPENED_AT.replace("Z", "+00:00")),
+                occurred_at=datetime.fromisoformat(OPENED_AT),
                 created_at=datetime.now(UTC),
                 source="import",
                 event_metadata={"reconciliation_key": key},
@@ -433,7 +430,7 @@ def test_conflicting_event_requires_review(seeded):
                 workspace_id=seeded["workspace"].id,
                 job_id=seeded["job"].id,
                 event_type="OPENED",
-                occurred_at=datetime.fromisoformat(OPENED_AT.replace("Z", "+00:00")),
+                occurred_at=datetime.fromisoformat(OPENED_AT),
                 created_at=datetime.now(UTC),
                 source="import",
                 event_metadata={"reconciliation_key": "a-different-key"},
@@ -503,13 +500,13 @@ def test_second_filled_for_job_rejected(seeded):
 
 
 def test_idempotency_key_is_deterministic(seeded):
-    arguments = dict(
-        workspace_id=seeded["workspace"].id,
-        job_id=seeded["job"].id,
-        event_type="OPENED",
-        occurred_at=datetime.fromisoformat(OPENED_AT.replace("Z", "+00:00")),
-        evidence_reference="letter-2026-1015",
-    )
+    arguments = {
+        "workspace_id": seeded["workspace"].id,
+        "job_id": seeded["job"].id,
+        "event_type": "OPENED",
+        "occurred_at": datetime.fromisoformat(OPENED_AT),
+        "evidence_reference": "letter-2026-1015",
+    }
     assert reconciliation_key_for(**arguments) == reconciliation_key_for(**arguments)
     other = dict(arguments, evidence_reference="different-reference")
     assert reconciliation_key_for(**arguments) != reconciliation_key_for(**other)
@@ -522,14 +519,13 @@ def test_idempotency_key_is_deterministic(seeded):
 
 def test_apply_rejected_on_sqlite(seeded):
     """Apply mode must never write outside PostgreSQL."""
-    with Session(seeded["engine"]) as session:
-        with pytest.raises(ApplyError, match="PostgreSQL only"):
-            apply_batch(
-                session,
-                workspace_id=seeded["workspace"].id,
-                payload=_payload(seeded, [_opened(seeded)]),
-                manifest_sha256="abc",
-            )
+    with Session(seeded["engine"]) as session, pytest.raises(ApplyError, match="PostgreSQL only"):
+        apply_batch(
+            session,
+            workspace_id=seeded["workspace"].id,
+            payload=_payload(seeded, [_opened(seeded)]),
+            manifest_sha256="abc",
+        )
     assert _count(seeded["engine"], JobLifecycleEvent) == 0
 
 
@@ -545,14 +541,13 @@ def test_apply_rejects_invalid_manifest_before_writing(seeded, monkeypatch):
 
     bind = seeded["engine"]
     monkeypatch.setattr(bind.dialect, "name", "postgresql", raising=False)
-    with Session(bind) as session:
-        with pytest.raises(ApplyError, match="manifest rejected"):
-            apply_batch(
-                session,
-                workspace_id=seeded["workspace"].id,
-                payload=_payload(seeded, [proposal]),
-                manifest_sha256="abc",
-            )
+    with Session(bind) as session, pytest.raises(ApplyError, match="manifest rejected"):
+        apply_batch(
+            session,
+            workspace_id=seeded["workspace"].id,
+            payload=_payload(seeded, [proposal]),
+            manifest_sha256="abc",
+        )
     assert _count(seeded["engine"], JobLifecycleEvent) == 0
 
 

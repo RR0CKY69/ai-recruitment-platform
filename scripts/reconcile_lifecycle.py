@@ -29,10 +29,11 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from sqlalchemy import select  # noqa: E402
+from sqlalchemy import select
 
-from ml_project.database import get_default_engine  # noqa: E402
-from ml_project.lifecycle_reconciliation import (  # noqa: E402
+from ml_project.database import get_default_engine
+from ml_project.lifecycle_apply import dry_run, dumps, plan_from_dry_run
+from ml_project.lifecycle_reconciliation import (
     ManifestError,
     ReadOnlyViolationError,
     close_readonly_session,
@@ -43,13 +44,12 @@ from ml_project.lifecycle_reconciliation import (  # noqa: E402
     reconcile,
     validate_against_workspace,
 )
-from ml_project.lifecycle_apply import dry_run, dumps, plan_from_dry_run  # noqa: E402
-from ml_project.lifecycle_reconciliation_report import (  # noqa: E402
+from ml_project.lifecycle_reconciliation_report import (
     analytics_snapshot,
     build_report,
     render,
 )
-from ml_project.models import Workspace  # noqa: E402
+from ml_project.models import Workspace
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

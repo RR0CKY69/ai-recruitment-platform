@@ -7,9 +7,9 @@ from pathlib import Path
 
 sys.stdout.reconfigure(encoding="utf-8")
 
-from ml_project.feature_extraction import build_training_dataset
 from ml_project.database import get_default_session_factory
-from ml_project.training_harness import run_experiment, ranking_metrics_feasibility
+from ml_project.feature_extraction import build_training_dataset
+from ml_project.training_harness import ranking_metrics_feasibility, run_experiment
 
 
 def main() -> int:

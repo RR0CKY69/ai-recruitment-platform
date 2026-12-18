@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
@@ -108,7 +108,7 @@ def test_event_foreign_keys_reject_cross_workspace_references(postgres_client):
                 workspace_id=records["workspace_a"],
                 job_id=records["job_b"],
                 event_type="OPENED",
-                occurred_at=datetime.now(timezone.utc),
+                occurred_at=datetime.now(UTC),
                 source="live",
                 event_metadata={},
             )

@@ -186,7 +186,7 @@ def test_regressor_predicts_continuous_scores(db, tmp_path, monkeypatch):
     assert result["partial"] is False
     assert "random_forest" in result["models"]
     assert "hist_gradient_boosting" in result["models"]
-    for model_name, model_result in result["models"].items():
+    for model_result in result["models"].values():
         for fold in model_result["folds"]:
             for pj in fold["per_job"]:
                 assert pj["evaluation_status"] == "complete"
@@ -475,8 +475,6 @@ def test_registry_version_is_unique(db, tmp_path, monkeypatch):
     second does not overwrite the first."""
     _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
 
-    import ml_project.capabilities.ranking_training as rtt_module
-    from ml_project.model_registry import ModelRegistry, default_registry_root
 
     registry_root = tmp_path / "registry"
     registry_root.mkdir()
@@ -508,8 +506,7 @@ def test_checksum_validation(db, tmp_path, monkeypatch):
     """The registered artifact's SHA-256 matches the metadata checksum."""
     _reviewer, workspace = _make_ranking_workspace(db, jobs=15, per_label=1)
 
-    import ml_project.capabilities.ranking_training as rtt_module
-    from ml_project.model_registry import ModelRegistry, ModelVersionID, default_registry_root
+    from ml_project.model_registry import ModelRegistry, ModelVersionID
 
     registry_root = tmp_path / "registry"
     registry_root.mkdir()
@@ -543,8 +540,8 @@ def test_checksum_validation(db, tmp_path, monkeypatch):
 
 def test_workspace_isolation(db, tmp_path):
     """Training on one workspace does not affect another workspace's data."""
-    reviewer_a, workspace_a = _make_ranking_workspace(db, slug="ws-a", jobs=15, per_label=1)
-    reviewer_b, workspace_b = _make_ranking_workspace(db, slug="ws-b", jobs=15, per_label=1)
+    _reviewer_a, workspace_a = _make_ranking_workspace(db, slug="ws-a", jobs=15, per_label=1)
+    _reviewer_b, workspace_b = _make_ranking_workspace(db, slug="ws-b", jobs=15, per_label=1)
 
     from ml_project.feature_extraction import build_training_dataset
 

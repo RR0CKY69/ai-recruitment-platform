@@ -7,7 +7,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -473,7 +473,7 @@ def validate_csv_data(data_dir: Path = DEFAULT_DATA_DIR) -> MigrationPlan:
     duplicate_counts = {dataset: len(rows) for dataset, rows in duplicate_rows.items()}
     duplicate_total = sum(duplicate_counts.values())
     report = {
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "mode": "dry_run",
         "data_dir": str(data_dir.resolve()),
         "source_hashes_sha256": source_hashes,
@@ -794,7 +794,7 @@ def execute_migration(
     pair_map: dict[tuple[str, str], UUID] = {}
 
     with session_factory.begin() as session:
-        import_timestamp = datetime.now(timezone.utc)
+        import_timestamp = datetime.now(UTC)
         workspace, reviewer, workspace_created, membership_created = _validate_workspace_and_reviewer(
             session,
             workspace_id=workspace_id,

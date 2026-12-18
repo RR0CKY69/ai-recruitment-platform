@@ -176,7 +176,7 @@ def worker_health_response(session: Session) -> dict[str, Any]:
     """Summarize recent worker health without conflating it with trainability."""
     try:
         purge_stale_worker_records(session)
-    except Exception:  # noqa: BLE001 - cleanup must not break health reporting
+    except Exception:
         logger.warning("training.worker_record_purge_failed", exc_info=True)
     workers = list(
         session.scalars(
@@ -380,7 +380,7 @@ def _verify_registry_artifacts(session: Session, registry: dict[str, Any]) -> No
             registry["artifact_verification_note"] = "artifact storage is not Tigris"
             return
         storage = get_artifact_storage(settings, read_only=True)
-    except Exception as error:  # noqa: BLE001 - diagnostics only
+    except (RuntimeError, ValueError, OSError) as error:
         registry["artifact_verification"] = "unavailable"
         registry["artifact_verification_note"] = f"storage unavailable: {type(error).__name__}"
         return
@@ -413,7 +413,7 @@ def _verify_registry_artifacts(session: Session, registry: dict[str, Any]) -> No
         expected_sha = record.artifact_sha256
         try:
             exists = storage.object_exists(artifact_key)
-        except Exception:  # noqa: BLE001 - transport failure is reported, not fatal
+        except Exception:  # noqa: BLE001 - any store failure degrades to "unavailable"
             registry["artifact_verification"] = "unavailable"
             registry["artifact_verification_note"] = "artifact store unreachable"
             return

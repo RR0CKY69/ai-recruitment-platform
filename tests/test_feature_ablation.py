@@ -80,7 +80,7 @@ def test_apply_feature_subset_preserves_identity_columns():
 
 
 def test_all_experiment_configs_reference_valid_columns():
-    for experiment_id, spec in ABLATION_EXPERIMENTS.items():
+    for spec in ABLATION_EXPERIMENTS.values():
         subset = spec["feature_subset"]
         if subset is None:
             continue
@@ -107,7 +107,7 @@ def test_ablation_suite_shares_identical_folds(tmp_path: Path):
     # same groups). run_ablation_suite itself verifies consistency internally;
     # here we additionally compare artifacts written per config/model.
     for experiment_id, model_results in results.items():
-        for model_name, result in model_results.items():
+        for result in model_results.values():
             assert result.dataset_summary["jobs"] == dataset.job_group.nunique()
             assert result.config["experiment_id"] == experiment_id
 
@@ -115,7 +115,7 @@ def test_ablation_suite_shares_identical_folds(tmp_path: Path):
 def test_ablation_artifacts_carry_metadata(tmp_path: Path):
     dataset = _dataset(_varied_rows())
     out = tmp_path / "ablation_meta"
-    results = run_ablation_suite(
+    run_ablation_suite(
         dataset, output_dir=out, n_splits=2, experiment_ids=["E1_tfidf_only"]
     )
     files = list(out.glob("random_forest_*_*.json"))
@@ -152,5 +152,5 @@ def test_suite_runs_all_eight_experiments(tmp_path: Path):
     results = run_ablation_suite(dataset, output_dir=tmp_path / "all", n_splits=2)
     assert set(results) == set(ABLATION_EXPERIMENTS)
     assert len(ABLATION_EXPERIMENTS) == 8
-    for experiment_id, model_results in results.items():
+    for model_results in results.values():
         assert set(model_results) == {"random_forest", "hist_gradient_boosting"}

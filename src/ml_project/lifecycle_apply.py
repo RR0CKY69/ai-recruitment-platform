@@ -25,7 +25,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 from uuid import UUID
@@ -146,7 +146,7 @@ def reconciliation_key_for(
             str(workspace_id),
             str(job_id),
             event_type,
-            occurred_at.astimezone(timezone.utc).isoformat(),
+            occurred_at.astimezone(UTC).isoformat(),
             EVIDENCE_SOURCE,
             evidence_reference,
         ]
@@ -268,8 +268,8 @@ def _existing_event(
 
 def _as_utc(value: datetime) -> datetime:
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _same_shape_existing(
@@ -482,9 +482,8 @@ def _chronology_conflict(session: Session, workspace_id: UUID, proposal: Proposa
         ).all()
     )
     closed_at = [e.occurred_at for e in events if e.event_type == "CLOSED"]
-    if proposal.event_type == "FILLED" and closed_at:
-        if proposal.occurred_at > max(closed_at):
-            return "proposed FILLED postdates the latest CLOSED event for this job"
+    if proposal.event_type == "FILLED" and closed_at and proposal.occurred_at > max(closed_at):
+        return "proposed FILLED postdates the latest CLOSED event for this job"
     return None
 
 
@@ -571,7 +570,7 @@ def apply_batch(
                 "evidence_source": proposal.evidence_source,
                 "evidence_reference": proposal.evidence_reference,
                 "confirmed_by": proposal.confirmed_by,
-                "applied_at": datetime.now(timezone.utc).isoformat(),
+                "applied_at": datetime.now(UTC).isoformat(),
             },
         )
         session.flush()

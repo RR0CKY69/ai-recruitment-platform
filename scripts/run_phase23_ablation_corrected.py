@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import text
@@ -42,7 +42,7 @@ def main() -> int:
     results = run_ablation_suite(dataset, output_dir=OUTPUT_DIR)
     report = {
         "experiment_id": EXPERIMENT_ID,
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "dataset": results["E0_baseline_all_features"]["random_forest"].dataset_summary,
         "folds_validation_pairs": [list(dataset.pair_id.iloc[v]) for _, v in folds],
         "experiments": {

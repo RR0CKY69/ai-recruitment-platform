@@ -26,11 +26,9 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
-
-from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ml_project.models import TrainingOutbox
@@ -92,7 +90,7 @@ class TrainingResult:
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _get_training_session_factory():
@@ -378,7 +376,7 @@ def _refresh_heartbeat_loop(
                         job_id,
                         DEFAULT_LEASE_DURATION_SECONDS,
                     )
-        except BaseException:  # noqa: BLE001 - heartbeat failure is non-fatal
+        except BaseException:
             logger.warning(
                 "training.heartbeat_refresh_failed job_id=%s; will retry next interval",
                 job_id,
@@ -673,7 +671,7 @@ def process_message(
                 elapsed,
                 result.artifact_reference,
             )
-        except BaseException as exc:  # noqa: BLE001 - durably record failures
+        except BaseException as exc:
             # Never leave the session in a failed transaction for the next use.
             session.rollback()
             if not _in_use(session):
@@ -700,7 +698,8 @@ def process_message(
             )
             session.commit()
             will_retry = attempt_retry_count <= max_retries
-            logger.error(
+            error_text = str(exc)
+            logger.exception(
                 "training.run_failed job_id=%s message_id=%s attempt=%s max_retries=%s retry=%s status=%s error_type=%s error=%s",
                 job_id,
                 message.message_id,
@@ -709,8 +708,7 @@ def process_message(
                 will_retry,
                 job.status,
                 type(exc).__name__,
-                exc,
-                exc_info=True,
+                error_text,
             )
             if will_retry:
                 # Leave the message unacknowledged so the queue redelivers it
@@ -749,7 +747,7 @@ def process_message(
 
 def _retire_outbox_entry(
     session: Session,
-    entry: "TrainingOutbox",
+    entry: TrainingOutbox,
     *,
     reason: str,
     log: logging.Logger,
@@ -884,7 +882,7 @@ def recover_unpublished_outbox(
                 payload=payload,
                 idempotency_key=idempotency_key,
             )
-        except BaseException as exc:  # noqa: BLE001 - keep trying other entries
+        except BaseException as exc:
             with session_factory() as session:
                 failed = session.get(_outbox_model(), outbox_id)
                 if failed is not None:
@@ -896,14 +894,14 @@ def recover_unpublished_outbox(
                         lease_token=lease_token,
                     )
                     session.commit()
-            logger.error(
+            error_text = str(exc)
+            logger.exception(
                 "training.outbox_publish_failed outbox_id=%s job_id=%s topic=%s error_type=%s error=%s",
                 outbox_id,
                 job_id,
                 topic,
                 type(exc).__name__,
-                exc,
-                exc_info=True,
+                error_text,
             )
             continue
 
@@ -1005,12 +1003,12 @@ class Worker:
         try:
             published = recover_unpublished_outbox(self.session_factory)
             logger.info("training.startup_outbox_recovery published=%s", published)
-        except BaseException as exc:  # noqa: BLE001 - queue unavailable at startup
-            logger.error(
+        except BaseException as exc:
+            error_text = str(exc)
+            logger.exception(
                 "training.startup_outbox_recovery_failed error_type=%s error=%s",
                 type(exc).__name__,
-                exc,
-                exc_info=True,
+                error_text,
             )
 
     def sweep(self) -> int:
@@ -1031,12 +1029,12 @@ class Worker:
             )
         try:
             return recover_unpublished_outbox(self.session_factory)
-        except BaseException as exc:  # noqa: BLE001 - queue unavailable; retry next sweep
-            logger.error(
+        except BaseException as exc:
+            error_text = str(exc)
+            logger.exception(
                 "training.outbox_sweep_failed error_type=%s error=%s",
                 type(exc).__name__,
-                exc,
-                exc_info=True,
+                error_text,
             )
             return 0
 
@@ -1057,7 +1055,7 @@ class Worker:
         )
         try:
             messages = self.consumer.poll(limit=5)
-        except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
+        except BaseException as exc:
             self._poll_errors += 1
             # Log the first failure at error level, then throttle repeats so a
             # sustained outage does not flood the daemon log.
@@ -1066,7 +1064,7 @@ class Worker:
                     "training.queue_poll_failed attempt=%s error_type=%s error=%s",
                     self._poll_errors,
                     type(exc).__name__,
-                    exc,
+                    str(exc),
                     exc_info=self._poll_errors <= 3,
                 )
             # Record the failure so health shows a degraded worker. A failed
@@ -1091,7 +1089,7 @@ class Worker:
                 error_type=error_type,
                 poll_error_count=poll_error_count,
             )
-        except BaseException:  # noqa: BLE001 - health is diagnostics, not control flow
+        except BaseException:
             logger.warning("training.worker_health_write_failed event=%s", event, exc_info=True)
 
     def run_once(self) -> bool:
@@ -1108,15 +1106,15 @@ class Worker:
             try:
                 process_message(message, self.session_factory, max_retries=self.max_retries)
                 self._processed += 1
-            except BaseException as exc:  # noqa: BLE001 - never kill the worker loop
+            except BaseException as exc:
                 self._errors += 1
-                logger.error(
+                error_text = str(exc)
+                logger.exception(
                     "training.message_processing_error message_id=%s job_id=%s error_type=%s error=%s",
                     message.message_id,
                     (message.payload or {}).get("job_id"),
                     type(exc).__name__,
-                    exc,
-                    exc_info=True,
+                    error_text,
                 )
                 # Do NOT acknowledge: the message must be redelivered so the
                 # job is not stranded in ``queued`` with a published outbox row.

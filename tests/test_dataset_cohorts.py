@@ -218,7 +218,7 @@ def _seed_phase110_fixture(db, tmp_path):
         db.flush()
         pairs.append(pair)
     # one test-cohort pair (added before labels so flush order is sane)
-    test_pair = _seed_pair(
+    _seed_pair(
         db, workspace, None, None,
         force_job_uuid=TEST_JOB,
         force_candidate_uuid=TEST_CANDIDATE,
@@ -277,15 +277,15 @@ def test_cohort_metrics_separate_test_original_and_production(db, tmp_path):
 
 
 def test_no_test_data_leakage_into_training_export(db, tmp_path):
-    canonical, report = _seed_phase110_fixture(db, tmp_path)
+    canonical, _report = _seed_phase110_fixture(db, tmp_path)
     # Training export = canonical minus the dashboard_test cohort.
     test_jobs = {str(TEST_JOB)}
     training_rows = canonical[~canonical["job_id"].isin(test_jobs)]
     test_rows = canonical[canonical["job_id"].isin(test_jobs)]
     assert len(test_rows) == 1
-    assert TEST_JOB not in set(
+    assert TEST_JOB not in {
         str(u) for u in training_rows["job_id"].unique()
-    )
+    }
     export_frame = training_rows.copy()
     summary = export_canonical_dataset(export_frame, tmp_path / "ml" / "training.csv")
     assert summary["rows_exported"] == len(training_rows)
@@ -312,7 +312,7 @@ def test_original_dataset_preserved_in_reconciliation(db, tmp_path):
 
 def test_conflict_excluded_and_pending_not_inferred(db, tmp_path):
     canonical, report = _seed_phase110_fixture(db, tmp_path)
-    metrics = dataset_readiness_metrics(canonical, report)
+    dataset_readiness_metrics(canonical, report)
     assert report.conflicts == 1
     assert report.pending_reviews == 1
     # The pending J002xC001 pair never appears in the canonical dataset.

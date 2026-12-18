@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -30,9 +29,7 @@ from ml_project.config import PROJECT_ROOT
 from ml_project.database import get_default_session_factory
 from ml_project.models import (
     AuditLog,
-    Candidate,
     EvaluationLabel,
-    Job,
     JobCandidate,
     User,
 )
@@ -171,7 +168,7 @@ def main() -> int:
         ]
         result["j005_c012"] = {
             "appears_in_canonical": len(j005_rows) == 1,
-            "count": int(len(j005_rows)),
+            "count": len(j005_rows),
             "relevance_label": int(j005_rows.iloc[0]["relevance_label"])
             if len(j005_rows) == 1 else None,
         }
@@ -206,7 +203,7 @@ def main() -> int:
     return 0
 
 
-from sqlalchemy import func, select  # noqa: E402
+from sqlalchemy import func, select
 
 if __name__ == "__main__":
     raise SystemExit(main())

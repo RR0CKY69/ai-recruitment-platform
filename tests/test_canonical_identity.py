@@ -111,7 +111,7 @@ def test_regression_two_legacy_less_pairs_never_merge(db):
     reviewer, workspace = _seed_workspace(db)
     _make_pair(db, workspace, None, None, 2, reviewer, force_job_uuid=TEST_JOB,
                force_candidate_uuid=TEST_CANDIDATE)
-    other = _make_pair(db, workspace, None, None, 0, reviewer)
+    _make_pair(db, workspace, None, None, 0, reviewer)
     db.commit()
 
     entries = load_database_labels(db)
@@ -168,7 +168,7 @@ def test_production_records_exported_with_uuid_keys(db):
     pd.DataFrame(
         columns=["job_id", "candidate_id", "relevance_label", "label_review_status"]
     ).to_csv(tmp / "evaluation.csv", index=False)
-    canonical, report = reconcile(tmp, db)
+    canonical, _report = reconcile(tmp, db)
     assert len(canonical) == 1
     row = canonical.iloc[0]
     assert row["job_id"] == str(prod.job_id)
@@ -184,7 +184,7 @@ def test_production_records_exported_with_uuid_keys(db):
 
 def test_original_dataset_records_retain_legacy_mappings(db):
     reviewer, workspace = _seed_workspace(db)
-    pair = _make_pair(db, workspace, "J001", "C001", 2, reviewer)
+    _make_pair(db, workspace, "J001", "C001", 2, reviewer)
     db.commit()
     import tempfile
     from pathlib import Path
@@ -238,7 +238,7 @@ def test_no_duplicate_pairs_exported(db):
     pd.DataFrame(
         columns=["job_id", "candidate_id", "relevance_label", "label_review_status"]
     ).to_csv(tmp / "evaluation.csv", index=False)
-    canonical, report = reconcile(tmp, db)
+    canonical, _report = reconcile(tmp, db)
     assert canonical.duplicated(["job_id", "candidate_id"]).sum() == 0
     assert len(canonical) == 3
 

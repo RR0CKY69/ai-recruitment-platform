@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -118,7 +118,7 @@ def _seed(factory):
                 actor_id=owner.id,
                 action="job.created",
                 entity_type="job",
-                created_at=datetime.now(timezone.utc),
+                created_at=datetime.now(UTC),
             )
         )
         return workspace.id, owner.email, outsider.email
@@ -209,7 +209,7 @@ def test_dashboard_overview_with_lifecycle_events(dashboard_client):
     client, factory = dashboard_client
     workspace_id, owner_email, _ = _seed(factory)
     token = _token(client, owner_email)
-    opened_at = datetime.now(timezone.utc) - timedelta(days=10)
+    opened_at = datetime.now(UTC) - timedelta(days=10)
     filled_at = opened_at + timedelta(days=4)
     with factory.begin() as session:
         from sqlalchemy import select

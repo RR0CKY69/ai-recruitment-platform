@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
@@ -161,7 +161,7 @@ def get_dashboard_overview(
         for stage in _PIPELINE_ORDER
     ]
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     dates = [(now - timedelta(days=offset)).date().isoformat() for offset in range(29, -1, -1)]
     since = now - timedelta(days=29)
     match_activity = _daily_counts(session, JobCandidate, workspace_id, since)

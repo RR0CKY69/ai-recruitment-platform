@@ -28,7 +28,6 @@ from ml_project.training.repository import (
     JobNotRequeueable,
     bump_outbox_attempts,
     claim_pending_outbox,
-    claim_training_job,
     create_training_job_and_outbox,
     mark_outbox_published,
     requeue_stranded_jobs,
@@ -78,7 +77,7 @@ def _queued_job_with_published_outbox(session):
 
 def test_requeue_of_queued_job_with_published_outbox_creates_new_pending_intent(session):
     """Returning the dead published row (old behaviour) left the job stranded."""
-    workspace, job, published_entry = _queued_job_with_published_outbox(session)
+    _workspace, job, published_entry = _queued_job_with_published_outbox(session)
 
     new_entry = requeue_training_job(session, job, reason="manual_requeue")
     session.commit()
@@ -121,7 +120,7 @@ def test_requeue_reuses_an_existing_pending_intent(session):
 
 def test_requeue_after_publish_cycles_are_distinct(session):
     """Each recovery of a stranded queued job yields exactly one fresh intent."""
-    workspace, job, _ = _queued_job_with_published_outbox(session)
+    _workspace, job, _ = _queued_job_with_published_outbox(session)
     first = requeue_training_job(session, job, reason="manual_requeue")
     session.commit()
     mark_outbox_published(session, first, message_id="msg-2")
@@ -138,7 +137,7 @@ def test_requeue_after_publish_cycles_are_distinct(session):
 
 
 def test_stranded_sweep_requeues_published_but_unclaimed_job(session):
-    workspace, job, _ = _queued_job_with_published_outbox(session)
+    _workspace, job, _ = _queued_job_with_published_outbox(session)
     stranded = requeue_stranded_jobs(session, older_than_seconds=0)
     session.commit()
     assert [j.id for j in stranded] == [job.id]
@@ -153,7 +152,7 @@ def test_stranded_sweep_requeues_published_but_unclaimed_job(session):
 
 def test_stranded_sweep_skips_jobs_with_pending_intent(session):
     user, workspace = _seed_workspace(session)
-    job, _ = create_training_job_and_outbox(
+    _job, _ = create_training_job_and_outbox(
         session,
         workspace_id=workspace.id,
         requested_by_id=user.id,
@@ -165,13 +164,13 @@ def test_stranded_sweep_skips_jobs_with_pending_intent(session):
 
 
 def test_stranded_sweep_respects_backoff_window(session):
-    workspace, job, publication = _queued_job_with_published_outbox(session)
+    _workspace, _job, _publication = _queued_job_with_published_outbox(session)
     # A worker claimed nothing, but only a moment ago: not yet stranded.
     assert requeue_stranded_jobs(session, older_than_seconds=3600) == []
 
 
 def test_stranded_sweep_exhausts_after_bounded_attempts(session):
-    workspace, job, _ = _queued_job_with_published_outbox(session)
+    _workspace, job, _ = _queued_job_with_published_outbox(session)
     row = session.get(TrainingJob, job.id)
     row.queue_recovery_attempts = MAX_QUEUE_RECOVERY_ATTEMPTS
     session.commit()
@@ -188,7 +187,7 @@ def test_stranded_sweep_exhausts_after_bounded_attempts(session):
 
 
 def test_stranded_sweep_ignores_terminal_and_archived_jobs(session):
-    workspace, job, _ = _queued_job_with_published_outbox(session)
+    _workspace, job, _ = _queued_job_with_published_outbox(session)
     row = session.get(TrainingJob, job.id)
     row.status = "cancelled"
     session.commit()
@@ -202,7 +201,7 @@ def test_stranded_sweep_ignores_terminal_and_archived_jobs(session):
 
 def test_claim_pending_outbox_leases_due_rows(session):
     user, workspace = _seed_workspace(session)
-    job, entry = create_training_job_and_outbox(
+    _job, entry = create_training_job_and_outbox(
         session,
         workspace_id=workspace.id,
         requested_by_id=user.id,
@@ -218,7 +217,7 @@ def test_claim_pending_outbox_leases_due_rows(session):
 
 def test_mark_outbox_published_is_idempotent(session):
     user, workspace = _seed_workspace(session)
-    job, entry = create_training_job_and_outbox(
+    _job, entry = create_training_job_and_outbox(
         session,
         workspace_id=workspace.id,
         requested_by_id=user.id,
@@ -261,7 +260,7 @@ def test_outbox_failure_backs_off_then_fails(session):
 
 def test_outbox_with_future_next_attempt_is_not_leased(session):
     user, workspace = _seed_workspace(session)
-    job, entry = create_training_job_and_outbox(
+    _job, entry = create_training_job_and_outbox(
         session,
         workspace_id=workspace.id,
         requested_by_id=user.id,
@@ -352,13 +351,13 @@ def test_shared_registry_is_idempotent(session, local_registry, monkeypatch):
         dataset_fingerprint=_fingerprint(session, workspace.id),
     )
     session.commit()
-    kwargs = dict(
-        workspace_id=workspace.id,
-        job=job,
-        model_name=name,
-        version=version,
-        local_registry_root=root,
-    )
+    kwargs = {
+        "workspace_id": workspace.id,
+        "job": job,
+        "model_name": name,
+        "version": version,
+        "local_registry_root": root,
+    }
     first = shared_registry.sync_local_registration_to_shared(session, **kwargs)
     session.commit()
     second = shared_registry.sync_local_registration_to_shared(session, **kwargs)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 from uuid import uuid4
 
@@ -56,26 +55,26 @@ def _artifact_bytes(dataset: TrainingDataset) -> bytes:
 
 
 def _registration_kwargs(dataset: TrainingDataset, **overrides):
-    kwargs = dict(
-        algorithm="random_forest",
-        experiment_id="E0_baseline_all_features",
-        dataset_fingerprint=dataset_fingerprint(dataset),
-        feature_schema_version="2.1",
-        feature_columns=list(FEATURE_COLUMNS),
-        excluded_features=[],
-        random_seed=42,
-        hyperparameters={"n_estimators": 200},
-        validation_strategy="GroupKFold grouped by job UUID (5 folds)",
-        fold_count=5,
-        macro_f1=0.712,
-        balanced_accuracy=0.731,
-        per_class_metrics={
+    kwargs = {
+        "algorithm": "random_forest",
+        "experiment_id": "E0_baseline_all_features",
+        "dataset_fingerprint": dataset_fingerprint(dataset),
+        "feature_schema_version": "2.1",
+        "feature_columns": list(FEATURE_COLUMNS),
+        "excluded_features": [],
+        "random_seed": 42,
+        "hyperparameters": {"n_estimators": 200},
+        "validation_strategy": "GroupKFold grouped by job UUID (5 folds)",
+        "fold_count": 5,
+        "macro_f1": 0.712,
+        "balanced_accuracy": 0.731,
+        "per_class_metrics": {
             "0": {"precision": 0.9, "recall": 0.8, "f1": 0.85},
             "1": {"precision": 0.5, "recall": 0.6, "f1": 0.55},
             "2": {"precision": 0.7, "recall": 0.7, "f1": 0.70},
         },
-        artifact_bytes=_artifact_bytes(dataset),
-    )
+        "artifact_bytes": _artifact_bytes(dataset),
+    }
     kwargs.update(overrides)
     return kwargs
 

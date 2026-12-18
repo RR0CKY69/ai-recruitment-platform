@@ -7,7 +7,7 @@ together.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -22,7 +22,7 @@ EVENT_SOURCES = frozenset({"live", "import"})
 
 
 def _timestamp(value: datetime | None) -> datetime:
-    return value or datetime.now(timezone.utc)
+    return value or datetime.now(UTC)
 
 
 def record_job_event(

@@ -7,7 +7,7 @@ import io
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -254,7 +254,7 @@ def execute_import(
     assigned = 0
     skipped_existing = 0
     skipped_assigned = 0
-    import_timestamp = datetime.now(timezone.utc)
+    import_timestamp = datetime.now(UTC)
     results: list[dict[str, Any]] = []
     try:
         for row in rows:

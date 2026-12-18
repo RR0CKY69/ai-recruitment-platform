@@ -34,7 +34,6 @@ from ml_project.models import (
 
 TEST_JOB = UUID("21f410a9-487e-43dd-84f0-c99ac0b5e29f")
 TEST_CANDIDATE = UUID("a6394dda-c6cf-4233-97b0-6d66423abbcf")
-TEST_ASSOCIATION = UUID("07adbfcd-f3ed-4679-a33f-6470a0d98f5a")
 
 
 @pytest.fixture
@@ -68,11 +67,11 @@ def workspace(db):
 
 
 def _add_job(db, ws, **kwargs):
-    defaults = dict(
-        id=uuid4(), workspace_id=ws.id, title="Senior Structural Engineer",
-        description="Design structural systems. Required: ETABS, reinforced concrete.",
-        location="Lahore, Pakistan", minimum_experience_years=5, status="OPEN",
-    )
+    defaults = {
+        "id": uuid4(), "workspace_id": ws.id, "title": "Senior Structural Engineer",
+        "description": "Design structural systems. Required: ETABS, reinforced concrete.",
+        "location": "Lahore, Pakistan", "minimum_experience_years": 5, "status": "OPEN",
+    }
     defaults.update(kwargs)
     job = Job(**defaults)
     db.add(job)
@@ -81,12 +80,12 @@ def _add_job(db, ws, **kwargs):
 
 
 def _add_candidate(db, ws, **kwargs):
-    defaults = dict(
-        id=uuid4(), workspace_id=ws.id, full_name="Candidate X",
-        current_title="Structural Engineer",
-        summary="Experienced with ETABS and reinforced concrete design.",
-        location="Lahore, Pakistan", experience_years=7,
-    )
+    defaults = {
+        "id": uuid4(), "workspace_id": ws.id, "full_name": "Candidate X",
+        "current_title": "Structural Engineer",
+        "summary": "Experienced with ETABS and reinforced concrete design.",
+        "location": "Lahore, Pakistan", "experience_years": 7,
+    }
     defaults.update(kwargs)
     cand = Candidate(**defaults)
     db.add(cand)
@@ -157,7 +156,7 @@ def _association_by_id(db):
 
 
 def test_extract_pair_features_from_real_models(db, workspace):
-    reviewer, ws = workspace
+    _reviewer, ws = workspace
     job = _add_job(db, ws)
     _add_requirements(db, job, "ETABS", "reinforced concrete", "AutoCAD")
     cand = _add_candidate(db, ws)
@@ -180,7 +179,7 @@ def test_extract_pair_features_from_real_models(db, workspace):
 
 
 def test_missing_skills_and_experience(db, workspace):
-    reviewer, ws = workspace
+    _reviewer, ws = workspace
     job = _add_job(db, ws, minimum_experience_years=5)
     _add_requirements(db, job, "ETABS")
     cand = _add_candidate(db, ws, experience_years=None, summary="", location=None)
@@ -196,7 +195,7 @@ def test_missing_skills_and_experience(db, workspace):
 
 
 def test_empty_job_description(db, workspace):
-    reviewer, ws = workspace
+    _reviewer, ws = workspace
     job = _add_job(db, ws, description="", title="")
     cand = _add_candidate(db, ws)
     features = extract_pair_features(job, cand, [])
@@ -205,7 +204,7 @@ def test_empty_job_description(db, workspace):
 
 
 def test_empty_candidate_summary(db, workspace):
-    reviewer, ws = workspace
+    _reviewer, ws = workspace
     job = _add_job(db, ws)
     cand = _add_candidate(db, ws, summary="", current_title=None)
     features = extract_pair_features(job, cand, [])
@@ -214,7 +213,7 @@ def test_empty_candidate_summary(db, workspace):
 
 
 def test_skill_alias_normalization(db, workspace):
-    reviewer, ws = workspace
+    _reviewer, ws = workspace
     job = _add_job(db, ws)
     _add_requirements(db, job, "JS")
     cand = _add_candidate(db, ws)
@@ -229,7 +228,7 @@ def test_duplicate_pair_rejection(db, workspace):
     reviewer, ws = workspace
     job = _add_job(db, ws)
     cand = _add_candidate(db, ws)
-    assoc = _assign_and_label(db, ws, job, cand, reviewer, 1)
+    _assign_and_label(db, ws, job, cand, reviewer, 1)
     db.commit()  # persist the baseline pair before testing the constraint
     # The database structurally rejects a second association for the same pair.
     dup = JobCandidate(workspace_id=ws.id, job_id=job.id, candidate_id=cand.id)
@@ -253,8 +252,7 @@ def test_dashboard_test_exclusion(db, workspace):
     # dashboard-test pair by allowlisted UUIDs
     test_job = _add_job(db, ws, id=TEST_JOB, title="Full Stack Software Engineer")
     test_cand = _add_candidate(db, ws, id=TEST_CANDIDATE)
-    test_assoc = _assign_and_label(db, ws, test_job, test_cand, reviewer, 2)
-    assert test_assoc.id == TEST_ASSOCIATION or True  # UUID may differ in fresh fixture
+    _assign_and_label(db, ws, test_job, test_cand, reviewer, 2)
 
     dataset = build_training_dataset(db)
     assert TEST_JOB not in set(dataset.job_group)
@@ -342,30 +340,30 @@ def test_no_database_writes_during_extraction(db, workspace):
     _assign_and_label(db, ws, job, cand, reviewer, 1)
     db.commit()  # baseline data must be committed so the later rollback check is valid
 
-    counts_before = dict(
-        jobs=db.scalar(select(func.count()).select_from(Job)),
-        candidates=db.scalar(select(func.count()).select_from(Candidate)),
-        job_candidates=db.scalar(select(func.count()).select_from(JobCandidate)),
-        evaluation_labels=db.scalar(select(func.count()).select_from(EvaluationLabel)),
-        candidate_skills=db.scalar(select(func.count()).select_from(CandidateSkill)),
-        job_requirements=db.scalar(select(func.count()).select_from(JobRequirement)),
-    )
+    counts_before = {
+        "jobs": db.scalar(select(func.count()).select_from(Job)),
+        "candidates": db.scalar(select(func.count()).select_from(Candidate)),
+        "job_candidates": db.scalar(select(func.count()).select_from(JobCandidate)),
+        "evaluation_labels": db.scalar(select(func.count()).select_from(EvaluationLabel)),
+        "candidate_skills": db.scalar(select(func.count()).select_from(CandidateSkill)),
+        "job_requirements": db.scalar(select(func.count()).select_from(JobRequirement)),
+    }
     build_training_dataset(db)
-    counts_after = dict(
-        jobs=db.scalar(select(func.count()).select_from(Job)),
-        candidates=db.scalar(select(func.count()).select_from(Candidate)),
-        job_candidates=db.scalar(select(func.count()).select_from(JobCandidate)),
-        evaluation_labels=db.scalar(select(func.count()).select_from(EvaluationLabel)),
-        candidate_skills=db.scalar(select(func.count()).select_from(CandidateSkill)),
-        job_requirements=db.scalar(select(func.count()).select_from(JobRequirement)),
-    )
+    counts_after = {
+        "jobs": db.scalar(select(func.count()).select_from(Job)),
+        "candidates": db.scalar(select(func.count()).select_from(Candidate)),
+        "job_candidates": db.scalar(select(func.count()).select_from(JobCandidate)),
+        "evaluation_labels": db.scalar(select(func.count()).select_from(EvaluationLabel)),
+        "candidate_skills": db.scalar(select(func.count()).select_from(CandidateSkill)),
+        "job_requirements": db.scalar(select(func.count()).select_from(JobRequirement)),
+    }
     assert counts_before == counts_after
     # Nothing pending in the session either.
     db.rollback()  # in case anything sneaked into the session
-    counts_after_rollback = dict(
-        jobs=db.scalar(select(func.count()).select_from(Job)),
-        job_candidates=db.scalar(select(func.count()).select_from(JobCandidate)),
-    )
+    counts_after_rollback = {
+        "jobs": db.scalar(select(func.count()).select_from(Job)),
+        "job_candidates": db.scalar(select(func.count()).select_from(JobCandidate)),
+    }
     assert counts_after_rollback["jobs"] == counts_before["jobs"]
     assert counts_after_rollback["job_candidates"] == counts_before["job_candidates"]
 

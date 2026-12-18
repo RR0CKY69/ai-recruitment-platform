@@ -17,6 +17,7 @@ assignments, the ML dashboard kept reporting frozen training counts ("8 jobs /
 from __future__ import annotations
 
 import json
+from datetime import UTC
 from pathlib import Path
 
 import pytest
@@ -317,9 +318,9 @@ def test_removed_assignment_leaves_dataset_but_keeps_profile(db):
     before_pairs, before_jobs, _ = _facts(db, workspace)
     association = db.scalar(select(JobCandidate).where(JobCandidate.workspace_id == workspace.id))
     candidate_id = association.candidate_id
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    association.removed_at = datetime.now(timezone.utc)
+    association.removed_at = datetime.now(UTC)
     db.commit()
 
     after_pairs, after_jobs, _ = _facts(db, workspace)

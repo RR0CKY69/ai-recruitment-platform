@@ -30,7 +30,7 @@ def _cohort_consistency_check(metrics: dict, canonical: pd.DataFrame) -> list[st
                 f"Cohort reviewed-label totals ({cohort_labels}) do not equal "
                 f"verified canonical records ({metrics['verified_pairs']})."
             )
-        if int(len(canonical)) != metrics["verified_pairs"]:
+        if len(canonical) != metrics["verified_pairs"]:
             problems.append(
                 f"Canonical export rows ({len(canonical)}) do not equal "
                 f"verified pairs ({metrics['verified_pairs']})."
@@ -119,7 +119,7 @@ def _run_growth_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def review_progress_frame(session) -> "pd.DataFrame":
+def review_progress_frame(session) -> pd.DataFrame:
     from ml_project.canonical_labels import review_progress_by_job
 
     return review_progress_by_job(session)

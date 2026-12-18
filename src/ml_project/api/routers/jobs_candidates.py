@@ -6,7 +6,7 @@ import io
 import os
 import re
 import zipfile
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -82,11 +82,9 @@ from ml_project.models import (
     Candidate,
     CandidateSkill,
     CandidateSource,
-    EvaluationLabel,
     Job,
     JobCandidate,
     JobRequirement,
-    MatchResult,
     Shortlist,
     User,
 )
@@ -399,7 +397,7 @@ def assign_candidate_to_job(
         session.add(association)
     else:
         previous_stage = association.stage
-        reactivation_at = datetime.now(timezone.utc)
+        reactivation_at = datetime.now(UTC)
         unassign_job_candidate(
             session,
             association,
@@ -629,7 +627,7 @@ def update_job_candidate_stage(
 
     previous_stage = association.stage
     association.stage = payload.stage
-    event_at = datetime.now(timezone.utc)
+    event_at = datetime.now(UTC)
     if previous_stage != payload.stage:
         record_stage_transition(
             session,
@@ -1368,7 +1366,7 @@ def _extract_pdf_text(content: bytes) -> str:
     """Extract text from a PDF file in memory."""
     try:
         reader = PdfReader(io.BytesIO(content))
-    except (PdfReadError, Exception):  # noqa: BLE001 - convert any PDF read error to safe 400
+    except PdfReadError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unable to read the PDF file. It may be corrupted or encrypted.",
@@ -1384,7 +1382,7 @@ def _extract_pdf_text(content: bytes) -> str:
     for page in reader.pages:
         try:
             text = page.extract_text() or ""
-        except Exception:  # noqa: BLE001 - per-page extraction failures are non-fatal
+        except Exception:  # noqa: BLE001 - one unreadable page must not abort the upload
             text = ""
         if text:
             parts.append(text)
@@ -1426,7 +1424,7 @@ def _validate_and_extract_docx(content: bytes) -> str:
 
     try:
         document = DocxDocument(io.BytesIO(content))
-    except (DocxPackageNotFoundError, Exception):  # noqa: BLE001 - convert any DOCX read error to safe 400
+    except (DocxPackageNotFoundError, zipfile.BadZipFile):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Unable to read the DOCX file. It may be corrupted.",

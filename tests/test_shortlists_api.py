@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -98,7 +98,7 @@ class FakeSession:
         for record in self.added:
             if isinstance(record, Shortlist):
                 record.id = record.id or uuid4()
-                record.created_at = record.created_at or datetime.now(timezone.utc)
+                record.created_at = record.created_at or datetime.now(UTC)
 
     def rollback(self):
         self.rollbacks += 1
@@ -117,7 +117,7 @@ def _row(status="ACTIVE", stage="SHORTLISTED"):
         job_candidate_id=association.id,
         added_by_id=USER_ID,
         status=status,
-        created_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
+        created_at=datetime(2026, 1, 2, tzinfo=UTC),
     )
     return shortlist, association, JOB, CANDIDATE, USER
 

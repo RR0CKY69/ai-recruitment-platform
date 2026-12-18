@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID
 
@@ -43,9 +43,9 @@ def _same_timestamp(left, right) -> bool:
     if left is None or right is None:
         return left is right
     if left.tzinfo is None:
-        left = left.replace(tzinfo=timezone.utc)
+        left = left.replace(tzinfo=UTC)
     if right.tzinfo is None:
-        right = right.replace(tzinfo=timezone.utc)
+        right = right.replace(tzinfo=UTC)
     return left == right
 
 
@@ -463,8 +463,8 @@ def upsert_evaluation(
         previous_updated_at = label.updated_at
         previous_aware = previous_updated_at
         if previous_aware.tzinfo is None:
-            previous_aware = previous_aware.replace(tzinfo=timezone.utc)
-        now = datetime.now(timezone.utc)
+            previous_aware = previous_aware.replace(tzinfo=UTC)
+        now = datetime.now(UTC)
         if now <= previous_aware:
             now = previous_aware + timedelta(microseconds=1)
 

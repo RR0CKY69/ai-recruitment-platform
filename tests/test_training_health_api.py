@@ -19,6 +19,7 @@ from ml_project.api.dependencies import get_api_session
 from ml_project.api.main import app
 from ml_project.models import (
     Base,
+    RegisteredModel,
     TrainingJob,
     TrainingOutbox,
     TrainingWorkerStatus,
@@ -27,8 +28,6 @@ from ml_project.models import (
     WorkspaceMember,
 )
 from ml_project.security import create_access_token
-from ml_project.config import ArtifactStorageSettings, get_effective_artifact_storage_settings
-from ml_project.models import RegisteredModel
 from ml_project.training.health import (
     QUEUED_JOB_SLA_SECONDS,
     WORKER_HEALTH_STALE_SECONDS,
@@ -261,7 +260,7 @@ def test_health_never_exposes_secrets(api, monkeypatch):
 
 
 def test_purge_stale_worker_records_removes_abandoned_rows(api):
-    client, session, _workspace, _admin, _ = api
+    _client, session, _workspace, _admin, _ = api
     now = _now()
     session.add(
         TrainingWorkerStatus(
@@ -340,7 +339,7 @@ class _FakeStorageForHealth:
 def test_health_artifact_verification_uses_public_storage_api(api, monkeypatch):
     """M3: _verify_registry_artifacts calls public object_exists(), never the
     private _object_exists()."""
-    client, session, workspace, admin, _ = api
+    _client, session, workspace, _admin, _ = api
 
     storage = _FakeStorageForHealth()
     monkeypatch.setattr(

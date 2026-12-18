@@ -32,7 +32,7 @@ import hashlib
 import json
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -294,9 +294,12 @@ class _ReadOnlyAuthorizer:
     }
         if action in denied:
             return 1  # SQLITE_DENY
-        if action == "SQLITE_PRAGMA" and isinstance(arg1, str):
-            if arg1.lower() in {"journal_mode", "synchronous", "locking_mode", "temp_store"}:
-                return 1
+        if (
+            action == "SQLITE_PRAGMA"
+            and isinstance(arg1, str)
+            and arg1.lower() in {"journal_mode", "synchronous", "locking_mode", "temp_store"}
+        ):
+            return 1
         return 0  # SQLITE_OK
 
 
@@ -444,7 +447,7 @@ def _parse_datetime(value: Any, label: str, errors: list[str]) -> datetime | Non
         errors.append(f"{label}: expected an ISO-8601 string or null")
         return None
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         errors.append(f"{label}: unparseable timestamp {value!r}")
         return None
@@ -695,9 +698,9 @@ def order_key(event: JobLifecycleEvent) -> tuple[datetime, datetime, str]:
     occurred = event.occurred_at
     created = event.created_at
     if occurred.tzinfo is None:
-        occurred = occurred.replace(tzinfo=timezone.utc)
+        occurred = occurred.replace(tzinfo=UTC)
     if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
+        created = created.replace(tzinfo=UTC)
     return (occurred, created, str(event.id))
 
 
@@ -882,18 +885,21 @@ def reconcile(
             for claim in job_claims
         ]
         for claim in job_claims:
-            if history is ClosureHistory.REOPENED_AFTER_CLOSED and claim.claimed_closed_at:
-                if claim.claimed_closed_at > _latest_reopen(events):
-                    warnings.append(
-                        {
-                            "code": "PENDING_REVIEW_MANIFEST_CLOSURE_AFTER_REOPEN",
-                            "job_id": str(job.id),
-                            "detail": (
-                                "manifest asserts a closure after the latest recorded reopen; "
-                                "a lifecycle CLOSED event is required to confirm current closure"
-                            ),
-                        }
-                    )
+            if (
+                history is ClosureHistory.REOPENED_AFTER_CLOSED
+                and claim.claimed_closed_at
+                and claim.claimed_closed_at > _latest_reopen(events)
+            ):
+                warnings.append(
+                    {
+                        "code": "PENDING_REVIEW_MANIFEST_CLOSURE_AFTER_REOPEN",
+                        "job_id": str(job.id),
+                        "detail": (
+                            "manifest asserts a closure after the latest recorded reopen; "
+                            "a lifecycle CLOSED event is required to confirm current closure"
+                        ),
+                    }
+                )
 
         conflict = cohort_conflict(session, workspace.id, job, hiring)
         if conflict is not None:
@@ -959,15 +965,15 @@ def reconcile(
 
 def _latest_reopen(events: list[JobLifecycleEvent]) -> datetime:
     candidates = [order_key(ev)[0] for ev in events if ev.event_type == "REOPENED"]
-    return max(candidates) if candidates else datetime.min.replace(tzinfo=timezone.utc)
+    return max(candidates) if candidates else datetime.min.replace(tzinfo=UTC)
 
 
 def _iso(value: datetime | None) -> str | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def stderr(message: str) -> None:

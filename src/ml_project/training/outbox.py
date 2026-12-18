@@ -147,11 +147,11 @@ class QueueConsumer(ABC):
 
     def extend_lease(self, message_id: str, *, seconds: float) -> None:
         """Extend the visibility lease for an in-flight message when supported."""
-        return None
+        return
 
     def initialize(self) -> None:
         """Initialize transport credentials before the worker reports ready."""
-        return None
+        return
 
 
 class LocalOutboxPublisher(OutboxPublisher):
@@ -358,7 +358,7 @@ def _sdk_installed() -> bool:
         import vercel.queue.sync  # noqa: F401  (import probe only)
 
         return True
-    except Exception:  # noqa: BLE001 - diagnostics only
+    except ImportError:
         return False
 
 
@@ -392,7 +392,7 @@ def publish_outbox_entry(
             payload=dict(entry.payload or {}),
             idempotency_key=entry.idempotency_key,
         )
-    except Exception as exc:  # durable outbox retries later
+    except Exception as exc:  # noqa: BLE001 - failure is recorded; the outbox retries later
         log.warning(
             "training.outbox.publish_failed outbox_id=%s job_id=%s reason=%s error_type=%s",
             entry.id,

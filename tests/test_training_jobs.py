@@ -1185,8 +1185,8 @@ def test_submit_training_rejects_missing_dataset_fingerprint(monkeypatch):
     rejected with 409 instead of storing an empty fingerprint."""
     from fastapi.testclient import TestClient
 
-    from ml_project.api.main import app
     from ml_project.api.dependencies import get_api_session
+    from ml_project.api.main import app
     from ml_project.api.schemas import ModelTrainingReadinessResponse
     from ml_project.models import Base, User, Workspace, WorkspaceMember
     from ml_project.security import create_access_token

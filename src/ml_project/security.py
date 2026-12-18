@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import jwt
@@ -61,7 +61,7 @@ def hash_refresh_token(token: str) -> str:
 def create_access_token(subject: UUID, settings: JWTSettings | None = None) -> str:
     """Issue a short-lived HS256 token without embedding roles or workspace access."""
     token_settings = settings or get_jwt_settings()
-    issued_at = datetime.now(timezone.utc)
+    issued_at = datetime.now(UTC)
     expires_at = issued_at + timedelta(minutes=token_settings.access_token_minutes)
     claims = {
         "sub": str(subject),

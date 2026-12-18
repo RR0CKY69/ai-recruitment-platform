@@ -7,12 +7,9 @@ Uses temporary directories for registry and experiment reports.
 from __future__ import annotations
 
 import hashlib
-import json
 import uuid
 from pathlib import Path
-from unittest.mock import MagicMock
 
-import numpy as np
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -22,10 +19,9 @@ from ml_project.capabilities.segmentation import (
     CAPABILITY_KEY,
     MAX_CLUSTERS,
     MIN_CANDIDATES,
-    RANDOM_STATE,
-    SEGMENTATION_MODEL_NAME,
     choose_cluster_count,
     evaluate_segmentation_snapshot,
+    predict_registered_segmentation,
     train_segmentation_snapshot,
     training_readiness,
 )
@@ -34,11 +30,9 @@ from ml_project.models import (
     Base,
     Candidate,
     CandidateSkill,
-    JobCandidate,
     Workspace,
     WorkspaceMember,
 )
-from ml_project.training_harness import EXPERIMENTS_DIR
 
 
 @pytest.fixture
@@ -296,10 +290,10 @@ def test_choose_cluster_count_respects_limits(db):
     workspace = _make_workspace_and_candidates(db, n_candidates=20)
     candidates = _get_workspace_candidates(db, workspace.id)
 
-    from ml_project.capabilities.segmentation import _raw_rows, _impute, _select_columns
+    from ml_project.capabilities.segmentation import _impute, _raw_rows, _select_columns
 
     eligible = sorted(candidates, key=lambda c: str(c.id))
-    matrix, used_features = _select_columns(_raw_rows(eligible))
+    matrix, _used_features = _select_columns(_raw_rows(eligible))
     matrix = _impute(matrix)
 
     n_clusters, silhouette = choose_cluster_count(matrix)
@@ -479,7 +473,7 @@ def test_evaluate_segmentation_snapshot_selects_exact_version(db, tmp_path):
     candidates = _get_workspace_candidates(db, workspace.id)
 
     # Register two versions: 1.0.0-exp and 1.0.1-exp
-    registry = ModelRegistry(tmp_path / "registry")
+    ModelRegistry(tmp_path / "registry")
     result_first = train_segmentation_snapshot(
         candidates, workspace_id=workspace.id, registry_root=tmp_path / "registry"
     )
@@ -595,7 +589,7 @@ def test_evaluate_segmentation_snapshot_cluster_metrics(db, tmp_path):
     workspace = _make_workspace_and_candidates(db, n_candidates=20)
     candidates = _get_workspace_candidates(db, workspace.id)
 
-    result = train_segmentation_snapshot(
+    train_segmentation_snapshot(
         candidates,
         workspace_id=workspace.id,
         registry_root=tmp_path / "registry",
@@ -639,7 +633,7 @@ def test_evaluate_segmentation_snapshot_stability_analysis(db, tmp_path):
     workspace = _make_workspace_and_candidates(db, n_candidates=20)
     candidates = _get_workspace_candidates(db, workspace.id)
 
-    result = train_segmentation_snapshot(
+    train_segmentation_snapshot(
         candidates,
         workspace_id=workspace.id,
         registry_root=tmp_path / "registry",
@@ -676,7 +670,7 @@ def test_evaluate_segmentation_snapshot_no_registry_writes(db, tmp_path):
     candidates = _get_workspace_candidates(db, workspace.id)
 
     # Register a model first
-    result = train_segmentation_snapshot(
+    train_segmentation_snapshot(
         candidates,
         workspace_id=workspace.id,
         registry_root=tmp_path / "registry",
@@ -684,7 +678,7 @@ def test_evaluate_segmentation_snapshot_no_registry_writes(db, tmp_path):
 
     # Record models before evaluation
     registry = ModelRegistry(tmp_path / "registry")
-    models_before = set(m.get("model_version_id") for m in registry.list_models())
+    models_before = {m.get("model_version_id") for m in registry.list_models()}
 
     eval_result = evaluate_segmentation_snapshot(
         db,
@@ -692,7 +686,7 @@ def test_evaluate_segmentation_snapshot_no_registry_writes(db, tmp_path):
         registry_root=tmp_path / "registry",
     )
 
-    models_after = set(m.get("model_version_id") for m in registry.list_models())
+    models_after = {m.get("model_version_id") for m in registry.list_models()}
     assert models_before == models_after, "Evaluation must not write to registry"
     # The evaluated model should already exist
     assert eval_result["model_version_id"] in models_before
@@ -708,7 +702,7 @@ def test_evaluate_segmentation_snapshot_writes_local_report(db, tmp_path):
     workspace = _make_workspace_and_candidates(db, n_candidates=20)
     candidates = _get_workspace_candidates(db, workspace.id)
 
-    result = train_segmentation_snapshot(
+    train_segmentation_snapshot(
         candidates,
         workspace_id=workspace.id,
         registry_root=tmp_path / "registry",
@@ -748,7 +742,7 @@ def test_evaluate_segmentation_snapshot_no_db_writes(db, tmp_path):
     candidates = _get_workspace_candidates(db, workspace.id)
 
     # Register a model first
-    result = train_segmentation_snapshot(
+    train_segmentation_snapshot(
         candidates,
         workspace_id=workspace.id,
         registry_root=tmp_path / "registry",
@@ -770,3 +764,53 @@ def test_evaluate_segmentation_snapshot_no_db_writes(db, tmp_path):
     ).count()
     assert candidates_before == candidates_after, "Evaluation must not write to DB"
     assert eval_result["n_candidates"] == candidates_before
+
+
+# ---------------------------------------------------------------------------
+# Prediction from a registered snapshot
+# ---------------------------------------------------------------------------
+
+
+def test_predict_registered_segmentation_uses_registered_snapshot(db, tmp_path):
+    """Prediction loads the registered workspace snapshot and returns assignments.
+
+    Regression test: the function used to reference an undefined ``settings``
+    variable, raising NameError as soon as a registered snapshot existed.
+    """
+    workspace = _make_workspace_and_candidates(db, n_candidates=20)
+    candidates = _get_workspace_candidates(db, workspace.id)
+
+    train_segmentation_snapshot(
+        candidates,
+        workspace_id=workspace.id,
+        registry_root=tmp_path / "registry",
+    )
+
+    prediction = predict_registered_segmentation(
+        candidates,
+        workspace_id=workspace.id,
+        registry_root=tmp_path / "registry",
+    )
+
+    assert prediction is not None
+    assert prediction["capability"] == CAPABILITY_KEY
+    assert prediction["state"] == "experimental"
+    assert prediction["model_version"] == "1.0.0-exp"
+    assert prediction["assignments"]
+    returned_ids = {item["candidate_id"] for item in prediction["assignments"]}
+    expected_ids = {str(candidate.id) for candidate in candidates}
+    assert returned_ids <= expected_ids
+
+
+def test_predict_registered_segmentation_none_without_snapshot(db, tmp_path):
+    """Prediction returns None when no snapshot is registered for the workspace."""
+    workspace = _make_workspace_and_candidates(db, n_candidates=20)
+    candidates = _get_workspace_candidates(db, workspace.id)
+
+    prediction = predict_registered_segmentation(
+        candidates,
+        workspace_id=workspace.id,
+        registry_root=tmp_path / "registry",
+    )
+
+    assert prediction is None

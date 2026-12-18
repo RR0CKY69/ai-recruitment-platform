@@ -13,22 +13,17 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
-import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import select
 
-from ml_project.canonical_labels import reconcile, load_legacy_csv_labels
+from ml_project.canonical_labels import load_legacy_csv_labels, reconcile
 from ml_project.config import PROJECT_ROOT
 from ml_project.database import get_default_session_factory
 from ml_project.dataset_cohorts import (
-    DASHBOARD_TEST_RECORDS,
-    Cohort,
     association_cohort_from_uuids,
 )
 from ml_project.models import (
-    AuditLog,
     Candidate,
     EvaluationLabel,
-    EvaluationNote,
     Job,
     JobCandidate,
 )
@@ -111,17 +106,12 @@ def main() -> int:
             else:
                 c["pending"] += 1
                 c["jobs"].add(a["job_uuid"])
-        for c in by_cohort.values():
-            job_pairs: dict[str, list[bool]] = defaultdict(list)
-            for a_id, a in assoc.items():
-                if a["cohort"] == c and False:
-                    pass
         # job completeness
         job_groups: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         for a_id, a in assoc.items():
             job_groups[a["cohort"]][a["job_uuid"]].append(a_id)
         for ckey, c in by_cohort.items():
-            for job, pairs in job_groups[ckey].items():
+            for pairs in job_groups[ckey].values():
                 c["jobs_total"] += 1
                 if all(assoc[p]["labels"] for p in pairs):
                     c["jobs_complete"] += 1
@@ -162,7 +152,7 @@ def main() -> int:
                 str(k): int(v) for k, v in canonical["relevance_label"].value_counts().sort_index().items()
             } if not canonical.empty else {},
             "canonical_jobs": sorted(set(canonical["job_id"])) if not canonical.empty else [],
-            "canonical_size": int(len(canonical)),
+            "canonical_size": len(canonical),
         }
 
         # unmapped-definition comparison: dashboard-style = missing legacy IDs
@@ -202,7 +192,7 @@ def main() -> int:
                     for i in cli_unmapped
                 ],
             },
-            "csv_reviewed_rows": int(len(load_legacy_csv_labels(PROJECT_ROOT / "data"))),
+            "csv_reviewed_rows": len(load_legacy_csv_labels(PROJECT_ROOT / "data")),
             "notes": "READ-ONLY; no database or CSV writes performed.",
         }
         print(json.dumps(result, indent=2, default=str))

@@ -203,8 +203,15 @@ def test_no_database_writes_during_training():
 
     from ml_project.feature_extraction import build_training_dataset
     from ml_project.models import (
-        Base, Candidate, EvaluationLabel, Job, JobCandidate, JobRequirement,
-        User, Workspace, WorkspaceMember,
+        Base,
+        Candidate,
+        EvaluationLabel,
+        Job,
+        JobCandidate,
+        JobRequirement,
+        User,
+        Workspace,
+        WorkspaceMember,
     )
 
     engine = create_engine(

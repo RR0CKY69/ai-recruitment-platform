@@ -18,9 +18,8 @@ auto-promoted.
 
 from __future__ import annotations
 
-import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -47,7 +46,7 @@ class RegisteredModelError(RuntimeError):
 
 
 def _utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def model_name_for_type(model_type: str) -> str:

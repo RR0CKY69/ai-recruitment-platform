@@ -9,15 +9,15 @@ signal and is never converted into a suitability label.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
-from pathlib import Path
-
 import hashlib
 import io
 import json
+import logging
 import re
 import warnings
-from typing import Any
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import joblib
 import numpy as np
@@ -29,9 +29,10 @@ from sklearn.metrics import (
     silhouette_score,
 )
 from sklearn.preprocessing import StandardScaler
+from sqlalchemy import select
 
-from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.artifact_storage import get_artifact_storage
+from ml_project.capabilities.status import CapabilityUnavailable
 from ml_project.model_registry import (
     ModelRegistry,
     ModelVersionID,
@@ -40,7 +41,11 @@ from ml_project.model_registry import (
 )
 from ml_project.models import Candidate
 from ml_project.training_harness import EXPERIMENTS_DIR
-from sqlalchemy import select
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 CAPABILITY_KEY = "segmentation"
 MIN_CANDIDATES = 12
@@ -473,11 +478,11 @@ def train_segmentation_snapshot(
             calinski_harabasz = float(
                 calinski_harabasz_score(matrix, base_labels)
             )
-        except Exception:
+        except ValueError:
             calinski_harabasz = None
         try:
             davies_bouldin = float(davies_bouldin_score(matrix, base_labels))
-        except Exception:
+        except ValueError:
             davies_bouldin = None
 
     report = {
@@ -530,9 +535,14 @@ def train_segmentation_snapshot(
         report_path.write_text(
             json.dumps(report, indent=2, sort_keys=True, default=str), encoding="utf-8"
         )
-    except Exception:
-        # Report writing is best-effort; the model registration is the durable result.
-        pass
+    except (OSError, TypeError, ValueError) as error:
+        # Report writing is best-effort; the model registration is the durable
+        # result, so a failed report must not fail the training run.
+        logger.warning(
+            "segmentation.report_write_failed error_type=%s error=%s",
+            type(error).__name__,
+            error,
+        )
 
     return {
         "model_name": SEGMENTATION_MODEL_NAME,
@@ -657,7 +667,7 @@ def evaluate_segmentation_snapshot(
     total = len(eligible)
 
     # Cluster sizes and percentages.
-    unique_labels, cluster_sizes = np.unique(labels, return_counts=True)
+    _, cluster_sizes = np.unique(labels, return_counts=True)
     cluster_sizes = [int(s) for s in cluster_sizes]
     cluster_percentages = [round(s / total * 100, 2) for s in cluster_sizes]
     imbalance_ratio = (
@@ -687,15 +697,15 @@ def evaluate_segmentation_snapshot(
     if n_clusters >= 2 and total > n_clusters:
         try:
             silhouette = float(silhouette_score(matrix, labels))
-        except Exception:
+        except ValueError:
             silhouette = None
         try:
             calinski_harabasz = float(calinski_harabasz_score(matrix, labels))
-        except Exception:
+        except ValueError:
             calinski_harabasz = None
         try:
             davies_bouldin = float(davies_bouldin_score(matrix, labels))
-        except Exception:
+        except ValueError:
             davies_bouldin = None
 
     # ---- SUPPLEMENTARY STABILITY ANALYSIS (NOT part of registered model eval) ----
@@ -758,19 +768,27 @@ def evaluate_segmentation_snapshot(
         ],
         "limitations": [
             "Evaluation is read-only; no model was fit or registered.",
-            "Silhouette, Calinski-Harabasz, and Davies-Bouldin scores require "
-            "n_clusters >= 2 and n_samples > n_clusters.",
-            "Adjusted Rand Index stability compares cluster assignments across "
-            "random seeds; lower values indicate less stable clusterings. Stability "
-            "results use temporary in-memory K-Means models and are supplementary "
-            "analysis, NOT part of the registered model's training history.",
+            (
+                "Silhouette, Calinski-Harabasz, and Davies-Bouldin scores require "
+                "n_clusters >= 2 and n_samples > n_clusters."
+            ),
+            (
+                "Adjusted Rand Index stability compares cluster assignments across "
+                "random seeds; lower values indicate less stable clusterings. Stability "
+                "results use temporary in-memory K-Means models and are supplementary "
+                "analysis, NOT part of the registered model's training history."
+            ),
         ],
         "warnings": [
-            "Segments describe profile structure only and are not suitability "
-            "or hiring signals.",
+            (
+                "Segments describe profile structure only and are not suitability "
+                "or hiring signals."
+            ),
             "Clustering quality scores are indicative, not conclusive.",
-            "Stability analysis uses temporary in-memory models and does not "
-            "evaluate the registered model's training history.",
+            (
+                "Stability analysis uses temporary in-memory models and does not "
+                "evaluate the registered model's training history."
+            ),
         ],
     }
 
@@ -806,6 +824,9 @@ def predict_registered_segmentation(
     registry_root: Any | None = None,
 ) -> dict[str, Any] | None:
     """Assign candidates using the latest verified workspace segmentation snapshot."""
+    from ml_project.config import get_artifact_storage_settings
+
+    settings = get_artifact_storage_settings()
     registry = ModelRegistry(
         registry_root if registry_root is not None else default_registry_root()
     )

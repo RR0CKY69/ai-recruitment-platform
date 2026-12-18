@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, cast
 from uuid import uuid4
 
@@ -13,7 +13,6 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ml_project.api.dependencies import get_api_session, get_current_user
-from ml_project.api.workspace_slugs import generate_workspace_slug
 from ml_project.api.rate_limit import InMemoryLoginRateLimiter, client_rate_limit_key
 from ml_project.api.schemas import (
     CurrentUserResponse,
@@ -21,6 +20,7 @@ from ml_project.api.schemas import (
     RegisterRequest,
     TokenResponse,
 )
+from ml_project.api.workspace_slugs import generate_workspace_slug
 from ml_project.config import (
     get_cors_origins,
     get_jwt_settings,
@@ -36,7 +36,6 @@ from ml_project.security import (
     verify_dummy_password,
     verify_password,
 )
-
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 login_rate_limiter = InMemoryLoginRateLimiter()
@@ -88,7 +87,7 @@ def _clear_refresh_cookie(response: Response) -> None:
 def _validate_origin(request: Request) -> None:
     try:
         origins = set(get_cors_origins())
-    except Exception:  # noqa: BLE001 - intentional broad catch for config errors
+    except RuntimeError:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Request not allowed.",
@@ -195,7 +194,7 @@ def login(
     try:
         refresh_token = generate_refresh_token()
         token_hash = hash_refresh_token(refresh_token)
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         family_id = uuid4()
 
         refresh_session = RefreshSession(
@@ -253,7 +252,7 @@ def refresh(
         )
 
     token_hash = hash_refresh_token(refresh_token)
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     try:
         # Lock the session row for update if possible.
@@ -289,7 +288,7 @@ def refresh(
         expires_at = refresh_session.expires_at
 
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+            expires_at = expires_at.replace(tzinfo=UTC)
 
         if expires_at <= now:
             refresh_session.revoked_at = now
@@ -370,7 +369,7 @@ def logout(
             )
 
             if refresh_session and refresh_session.revoked_at is None:
-                refresh_session.revoked_at = datetime.now(timezone.utc)
+                refresh_session.revoked_at = datetime.now(UTC)
                 session.commit()
             elif refresh_session:
                 session.rollback()

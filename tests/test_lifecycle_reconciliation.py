@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -23,13 +23,13 @@ from ml_project.lifecycle_reconciliation import (
     BusinessOutcome,
     ClosureHistory,
     CurrentState,
+    DateAssertion,
     FillOrderStatus,
     HiringOutcome,
     ManifestError,
     PairAssertion,
     PairClassification,
     ReadOnlyViolationError,
-    DateAssertion,
     close_readonly_session,
     derive_closure_history,
     derive_current_state,
@@ -52,9 +52,6 @@ from ml_project.models import (
     Workspace,
     WorkspaceMember,
 )
-
-UTC = timezone.utc
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -274,7 +271,7 @@ def test_confirmed_hire_without_date_still_confirmed():
 
 
 def test_omitted_association_defaults_to_unresolved(seeded, tmp_path):
-    jobs, decisions, _ = _run(seeded, _base_payload(seeded["workspace"].id), tmp_path)
+    jobs, _decisions, _ = _run(seeded, _base_payload(seeded["workspace"].id), tmp_path)
     row = _job_row(jobs, seeded["job"])
     assert row["hiring_outcome"] == HiringOutcome.UNRESOLVED.value
     entry = row["pair_decisions"][0]
@@ -862,8 +859,10 @@ def test_row_counts_unchanged_after_reads_and_failed_writes(seeded):
         for statement in (
             "UPDATE jobs SET title = 'x'",
             "DELETE FROM job_candidates",
-            "INSERT INTO candidates (id, workspace_id, full_name, summary, created_at, updated_at) "
-            "VALUES (randomblob(16), randomblob(16), 'x', '', datetime('now'), datetime('now'))",
+            (
+                "INSERT INTO candidates (id, workspace_id, full_name, summary, created_at, updated_at) "
+                "VALUES (randomblob(16), randomblob(16), 'x', '', datetime('now'), datetime('now'))"
+            ),
         ):
             with pytest.raises((ReadOnlyViolationError, SQLAlchemyError)):
                 ro.session.execute(text(statement))

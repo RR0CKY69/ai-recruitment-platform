@@ -44,13 +44,13 @@ import numpy as np
 import pandas as pd
 from sklearn.base import RegressorMixin
 from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
-from sklearn.metrics import balanced_accuracy_score, f1_score, mean_squared_error, r2_score
+from sklearn.metrics import mean_squared_error, r2_score
 
 from ml_project.capabilities.ranking import ranking_readiness
 from ml_project.evaluation import evaluate_job_ranking
 from ml_project.feature_extraction import TrainingDataset, build_training_dataset
 from ml_project.model_registry import ModelRegistry, ModelVersionID, RegistryError
-from ml_project.training_harness import MODEL_FACTORIES, dataset_fingerprint, make_folds
+from ml_project.training_harness import dataset_fingerprint, make_folds
 
 EXPERIMENTS_DIR = Path("reports") / "experiments"
 
@@ -359,7 +359,7 @@ def train_ranking_experiment(
 
         except RankingEvaluationIncompleteError:
             raise
-        except Exception as exc:  # noqa: BLE001 — isolate model failures
+        except Exception as exc:  # noqa: BLE001 - one model's failure is collected, not fatal
             failures.append({"model_name": model_name, "error": str(exc)})
 
     if not results and failures:

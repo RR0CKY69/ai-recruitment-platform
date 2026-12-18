@@ -14,10 +14,9 @@ Covered here because apply mode refuses SQLite:
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from threading import Barrier
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 import pytest
@@ -33,7 +32,6 @@ from ml_project.models import (
     Workspace,
 )
 
-UTC = timezone.utc
 OPENED_AT = "2026-10-15T09:00:00Z"
 HIRE_AT = "2026-11-01T12:00:00Z"
 
@@ -191,14 +189,13 @@ def test_rollback_removes_the_whole_batch(factory_scoped, seeded, monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(lifecycle_apply, "record_job_event", exploding)
-    with pytest.raises(RuntimeError, match="injected failure"):
-        with factory_scoped.begin() as session:
-            apply_batch(
-                session,
-                workspace_id=seeded["workspace_id"],
-                payload=payload,
-                manifest_sha256="pg-sha",
-            )
+    with pytest.raises(RuntimeError, match="injected failure"), factory_scoped.begin() as session:
+        apply_batch(
+            session,
+            workspace_id=seeded["workspace_id"],
+            payload=payload,
+            manifest_sha256="pg-sha",
+        )
     assert _count(factory_scoped, seeded["workspace_id"]) == 0
 
 

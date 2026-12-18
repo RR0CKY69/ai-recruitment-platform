@@ -13,9 +13,8 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
-from ml_project.feature_extraction import build_training_dataset, dataset_summary
 from ml_project.database import get_default_session_factory
-from ml_project.models import Candidate, JobCandidate
+from ml_project.feature_extraction import build_training_dataset, dataset_summary
 
 
 def main() -> int:
@@ -29,7 +28,7 @@ def main() -> int:
         assert len(set(dataset.pair_id)) == len(dataset.pair_id)
         # Duplicate guard.
         pairs = list(zip(dataset.features.index, dataset.pair_id))
-        assert len(pairs) == len(set(p[1] for p in pairs))
+        assert len(pairs) == len({p[1] for p in pairs})
         print(json.dumps(summary, indent=2))
         Path("reports/phase21_feature_dataset.json").write_text(
             json.dumps(summary, indent=2), encoding="utf-8"
