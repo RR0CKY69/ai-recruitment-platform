@@ -12,7 +12,9 @@ requires-python = ">=3.11"
 dependencies = [
     "joblib>=1.3",
     "pandas>=2.0",
-    "scikit-learn>=1.4",
+    # Pinned to the version that produced the registered model artifacts:
+    # scikit-learn 1.10 changed Tree.__cinit__ and cannot unpickle them.
+    "scikit-learn==1.9.1",
     "SQLAlchemy>=2.0,<2.1",
     "fastapi>=0.115,<1",
     "PyJWT>=2.8,<3",

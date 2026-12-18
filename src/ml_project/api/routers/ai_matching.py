@@ -128,9 +128,24 @@ def rank_job_candidates(
     require_workspace_membership(session, user, payload.workspace_id)
     job = _workspace_job(session, payload.workspace_id, payload.job_id)
     candidates = _assigned_candidates(session, payload.workspace_id, job.id)
-    trained = ranking.predict_trained_job_ranking(
-        session, job, candidates
-    )
+    trained = None
+    try:
+        trained = ranking.predict_trained_job_ranking(session, job, candidates)
+    except Exception as error:
+        logger.exception(
+            "ranking.model_run_failed request_id=%s workspace_id=%s job_id=%s",
+            getattr(request.state, "request_id", None),
+            payload.workspace_id,
+            payload.job_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail={
+                "capability": "ranking",
+                "state": "error",
+                "reason": "The ranking model run could not be completed.",
+            },
+        ) from error
     if trained is not None:
         return RankingResponse(
             capability="ranking",
