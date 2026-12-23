@@ -201,7 +201,9 @@ def run_matching(
                 hybrid_score=combined,
                 explanation={
                     "matched_skills": signals["matched_skills"],
+                    "related_skills": signals.get("related_skills", []),
                     "missing_skills": signals["missing_skills"],
+                    "skill_match_details": signals.get("skill_match_details", []),
                     "experience_required": signals["experience_required"],
                     "experience_candidate": signals["experience_candidate"],
                     "experience_unknown": signals["experience_compatibility"] == "Unknown",
@@ -218,7 +220,9 @@ def run_matching(
             existing.hybrid_score = combined
             existing.explanation = {
                 "matched_skills": signals["matched_skills"],
+                "related_skills": signals.get("related_skills", []),
                 "missing_skills": signals["missing_skills"],
+                "skill_match_details": signals.get("skill_match_details", []),
                 "experience_required": signals["experience_required"],
                 "experience_candidate": signals["experience_candidate"],
                 "experience_unknown": signals["experience_compatibility"] == "Unknown",

@@ -398,6 +398,7 @@ function CandidateRow({
   onShortlist: () => void
 }) {
   const matched = result.explanation?.matched_skills?.length ?? 0
+  const related = result.explanation?.related_skills?.length ?? 0
   const missing = result.explanation?.missing_skills?.length ?? 0
   return (
     <tr className={selected ? 'is-selected' : ''}>
@@ -415,7 +416,7 @@ function CandidateRow({
       <td className="matching-table-value">{formatScore(result.skill_coverage)}</td>
       <td><StatusBadge label={result.experience_compatibility ?? 'Unavailable'} tone={compatibilityTone(result.experience_compatibility)} /></td>
       <td><StatusBadge label={result.location_compatibility ?? 'Unavailable'} tone={compatibilityTone(result.location_compatibility)} /></td>
-      <td><div className="matching-skill-counts"><span className="is-matched">{matched} matched</span><span className={missing ? 'is-missing' : ''}>{missing} missing</span></div></td>
+      <td><div className="matching-skill-counts"><span className="is-matched">{matched} matched</span>{related > 0 && <span className="is-related">{related} related</span>}<span className={missing ? 'is-missing' : ''}>{missing} missing</span></div></td>
       <td>
         <button type="button" className={`matching-row-action ${shortlisted ? 'is-shortlisted' : ''}`} disabled={pending} onClick={onShortlist}>
           {shortlisted ? <><Check size={13} aria-hidden="true" /> Shortlisted</> : <><Plus size={13} aria-hidden="true" /> Shortlist</>}
@@ -475,12 +476,22 @@ function Metric({ icon: Icon, label, value, note, tone = 'neutral' }: { icon: ty
 
 function SkillExplanation({ candidate }: { candidate: MatchResult }) {
   const matched = candidate.explanation?.matched_skills ?? []
+  const related = candidate.explanation?.related_skills ?? []
   const missing = candidate.explanation?.missing_skills ?? []
+  const details = candidate.explanation?.skill_match_details ?? []
+  const relatedReason = (skill: string) =>
+    details.find(detail => detail.required === skill && detail.status === 'related')?.reason
   return (
     <div className="matching-detail-skill-explanation">
       <div><span>Matched skills</span><div>{matched.length ? matched.map(skill => <span key={skill} className="is-matched">{skill}</span>) : <small>None listed</small>}</div></div>
+      {related.length > 0 && (
+        <div>
+          <span>Related skills (not counted as matched)</span>
+          <div>{related.map(skill => <span key={skill} className="is-related" title={relatedReason(skill)}>{skill}</span>)}</div>
+        </div>
+      )}
       <div><span>Missing skills</span><div>{missing.length ? missing.map(skill => <span key={skill} className="is-missing">{skill}</span>) : <small>None listed</small>}</div></div>
-      <p><CircleHelp size={14} aria-hidden="true" /> An unlisted skill is not proof that a candidate lacks it.</p>
+      <p><CircleHelp size={14} aria-hidden="true" /> An unlisted skill is not proof that a candidate lacks it. Related skills are context, not an automatic match.</p>
     </div>
   )
 }

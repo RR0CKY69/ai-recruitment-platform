@@ -69,7 +69,16 @@ const matchData = [{
   location_compatibility: 'Exact match',
   semantic_similarity: null,
   hybrid_score: null,
-  explanation: { matched_skills: ['python'], missing_skills: ['django'] },
+  explanation: {
+    matched_skills: ['python'],
+    related_skills: ['docker'],
+    missing_skills: ['django'],
+    skill_match_details: [
+      { required: 'python', candidate: 'python', status: 'matched', reason: 'Exact skill match.' },
+      { required: 'docker', candidate: 'kubernetes', status: 'related', reason: 'Related skill family.' },
+      { required: 'django', candidate: null, status: 'missing', reason: 'No candidate skill supplied.' },
+    ],
+  },
 }]
 
 const capabilitiesData = {
@@ -177,6 +186,7 @@ test('displays stored matching results', async () => {
   expect(screen.getAllByText('Meets minimum').length).toBeGreaterThan(0)
   expect(screen.getAllByText('Exact match').length).toBeGreaterThan(0)
   expect(screen.getByText('1 matched')).toBeInTheDocument()
+  expect(screen.getByText('1 related')).toBeInTheDocument()
   expect(screen.getByText('1 missing')).toBeInTheDocument()
 })
 

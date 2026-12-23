@@ -210,8 +210,11 @@ def extract_pair_features(
     matched_skills: list[Any] = list(coverage["matched_skills"])
     missing_skills: list[Any] = list(coverage["missing_skills"])
     matched_count = len(matched_skills)
-    missing_count = len(missing_skills)
     required_count = len(required_skills)
+    # Keep the frozen feature's invariant (missing = required - matched) so a
+    # related-but-not-equivalent skill is still "not matched" for the model,
+    # even though it is reported separately (not as "missing") in the UI.
+    missing_count = required_count - matched_count
 
     candidate_years = candidate.experience_years
     required_years = job.minimum_experience_years
@@ -244,7 +247,11 @@ def extract_pair_features(
         result.update(
             {
                 "matched_skills": [str(skill) for skill in matched_skills],
+                "related_skills": [
+                    str(skill) for skill in coverage.get("related_skills", [])
+                ],
                 "missing_skills": [str(skill) for skill in missing_skills],
+                "skill_match_details": coverage.get("skill_match_details", []),
                 "location_compatibility": loc,
             }
         )

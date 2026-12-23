@@ -8,6 +8,8 @@ from collections.abc import Mapping
 
 import pandas as pd
 
+from ml_project.skill_taxonomy import canonical_skill, explain_relation
+
 
 def _normalize_term(value: object) -> str:
     """Normalize case and whitespace while preserving punctuation to avoid false matches."""
@@ -23,16 +25,58 @@ def _split_terms(value: object) -> list[str]:
 
 
 def skill_coverage(required_skills: object, candidate_skills: object) -> dict[str, object]:
-    """Compare semicolon-separated skill terms using exact normalized term matches."""
+    """Compare semicolon-separated skills through the canonical taxonomy.
+
+    A required skill is ``matched`` when the candidate has an equivalent skill
+    (exact or a known synonym), ``related`` when the candidate has a skill from
+    the same family but not an interchangeable one, and ``missing`` otherwise.
+    Only equivalent matches count toward coverage; related skills are reported
+    separately so they can inform a recruiter without inflating the score.
+    """
     required = _split_terms(required_skills)
-    candidate_terms = {normalize_skill(term) for term in _split_terms(candidate_skills)}
-    matched = [term for term in required if normalize_skill(term) in candidate_terms]
-    missing = [term for term in required if normalize_skill(term) not in candidate_terms]
+    candidate_terms = _split_terms(candidate_skills)
+    matched: list[str] = []
+    related: list[str] = []
+    missing: list[str] = []
+    details: list[dict[str, object]] = []
+
+    for term in required:
+        best: dict[str, object] | None = None
+        for candidate in candidate_terms:
+            relation = explain_relation(term, candidate)
+            if relation["status"] == "matched":
+                best = relation
+                break
+            if relation["status"] == "related" and (
+                best is None or best.get("status") != "related"
+            ):
+                best = relation
+
+        status = str(best["status"]) if best is not None else "missing"
+        if status == "matched":
+            matched.append(term)
+        elif status == "related":
+            related.append(term)
+        else:
+            missing.append(term)
+        details.append(
+            best
+            if best is not None
+            else {
+                "required": term,
+                "candidate": None,
+                "status": "missing",
+                "reason": "No candidate skill supplied.",
+            }
+        )
+
     coverage = len(matched) / len(required) * 100 if required else 0.0
     return {
         "matched_skills": matched,
+        "related_skills": related,
         "missing_skills": missing,
         "skill_coverage_percent": coverage,
+        "skill_match_details": details,
     }
 
 
@@ -88,29 +132,15 @@ def assess_candidate(job: Mapping[str, object], candidate: Mapping[str, object])
 }
 
 
-SKILL_ALIASES = {
-    "js": "javascript",
-    "javascript": "javascript",
-    "react.js": "react",
-    "reactjs": "react",
-    "react": "react",
-    "ml": "machine learning",
-    "machine learning": "machine learning",
-    "nlp": "natural language processing",
-    "natural language processing": "natural language processing",
-    "asp.net": "asp.net",
-    "asp net": "asp.net",
-    "aspnet": "asp.net",
-    "python": "python",
-    "py": "python",
-}
-
-
 def normalize_skill(value: object) -> str:
+    """Return the canonical skill name used by the taxonomy.
+
+    Kept as a public function in this module because callers and tests have
+    imported it from here since the original alias map.
+    """
     if pd.isna(value):
         return ""
-    term = " ".join(str(value).casefold().split())
-    return SKILL_ALIASES.get(term, term)
+    return canonical_skill(value)
 
 
 def combined_score(

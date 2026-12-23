@@ -1930,6 +1930,12 @@ button, input, select, textarea { font: inherit; }
   background: rgba(245, 158, 11, 0.08);
 }
 
+.matching-skill-counts .is-related {
+  border-color: rgba(129, 140, 248, 0.3);
+  color: #c7d2fe;
+  background: rgba(99, 102, 241, 0.1);
+}
+
 .matching-row-action {
   min-height: 2rem;
   padding: 0.35rem 0.55rem;
@@ -2108,6 +2114,11 @@ button, input, select, textarea { font: inherit; }
 .matching-detail-skill-explanation .is-missing {
   color: #fbbf24;
   background: rgba(245, 158, 11, 0.1);
+}
+
+.matching-detail-skill-explanation .is-related {
+  color: #c7d2fe;
+  background: rgba(99, 102, 241, 0.12);
 }
 
 .matching-detail-skill-explanation p {

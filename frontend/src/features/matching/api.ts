@@ -13,7 +13,16 @@ export interface MatchResult {
   hybrid_score: number | null
   explanation: {
     matched_skills?: string[]
+    related_skills?: string[]
     missing_skills?: string[]
+    skill_match_details?: {
+      required?: string
+      candidate?: string | null
+      status?: 'matched' | 'related' | 'missing'
+      reason?: string
+      required_canonical?: string
+      candidate_canonical?: string
+    }[]
     experience_required?: string
     experience_candidate?: string
     experience_unknown?: boolean
